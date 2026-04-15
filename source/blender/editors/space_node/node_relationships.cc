@@ -12,14 +12,21 @@
 
 #include "DNA_array_utils.hh"
 #include "DNA_node_types.h"
+#include "DEG_depsgraph.hh"
+#include "DEG_depsgraph_build.hh"
 
 #include "BLI_easing.h"
 #include "BLI_listbase.h"
 #include "BLI_math_geom.h"
 #include "BLI_stack.hh"
+#include "BLI_string.h"
 #include "BLI_vector.hh"
 
 #include "BKE_context.hh"
+#include "BKE_anim_data.hh"
+#include "BKE_fcurve.hh"
+#include "BKE_fcurve_driver.h"
+#include "BKE_idprop.hh"
 #include "BKE_main_invariants.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
@@ -28,6 +35,7 @@
 #include "BKE_screen.hh"
 
 #include "ED_node.hh" /* own include */
+#include "ED_keyframing.hh"
 #include "ED_render.hh"
 #include "ED_screen.hh"
 #include "ED_space_api.hh"
@@ -36,6 +44,8 @@
 #include "RNA_access.hh"
 #include "RNA_define.hh"
 #include "RNA_prototypes.hh"
+#include "RNA_path.hh"
+
 
 #include "WM_api.hh"
 #include "WM_types.hh"
@@ -3128,5 +3138,372 @@ void NODE_OT_insert_offset(wmOperatorType *ot)
 /** \} */
 
 }  // namespace ed::space_node
+
+/* -------------------------------------------------------------------- */
+/** \name Property Send Operator
+ * \brief Send a custom property to a node socket as a driver
+ * \{ */
+
+struct bNodePropertyDrag {
+  std::string data_path;
+  std::string property_name;
+  std::string property_type;
+
+  bNodeSocket *hovered_socket = nullptr;
+  int2 cursor{0, 0};
+
+  SpaceNode *snode = nullptr;
+  ARegion *region = nullptr;
+  bNode *source_node = nullptr;
+};
+
+static bool node_property_send_poll(bContext *C)
+{
+  if (!ED_operator_node_editable(C)) {
+    return false;
+  }
+  return true;
+}
+
+static void node_property_send_cancel(bContext *C, wmOperator *op)
+{
+  bNodePropertyDrag *drag = static_cast<bNodePropertyDrag *>(op->customdata);
+  if (!drag) {
+    return;
+  }
+
+  if (drag->snode && drag->snode->runtime) {
+    drag->snode->runtime->highlighted_socket_path.clear();
+  }
+
+  MEM_delete(drag);
+  op->customdata = nullptr;
+
+  ED_region_tag_redraw(CTX_wm_region(C));
+}
+
+static void node_property_send_highlight(bNodePropertyDrag &drag, const float2 &cursor)
+{
+  SpaceNode &snode = *drag.snode;
+  ARegion &region = *drag.region;
+
+  bNodeSocket *sock = ed::space_node::node_find_indicated_socket(snode, region, cursor, SOCK_IN);
+
+  if (sock) {
+    if (sock != drag.hovered_socket) {
+      drag.hovered_socket = sock;
+      snode.runtime->highlighted_socket_path = sock->identifier;
+      printf("NODE_OT_properties_send: Highlighting socket %s on node %s\n", 
+             sock->identifier, sock->owner_node().name);
+      ED_region_tag_redraw(&region);
+    }
+  }
+}
+
+static bool socket_type_compatible(const std::string &prop_type, const eNodeSocketDatatype socket_type)
+{
+  if (prop_type == "float") {
+    return socket_type == SOCK_FLOAT || socket_type == SOCK_INT || socket_type == SOCK_VECTOR ||
+           socket_type == SOCK_RGBA;
+  }
+  if (prop_type == "int") {
+    return socket_type == SOCK_FLOAT || socket_type == SOCK_INT;
+  }
+  if (prop_type == "bool") {
+    return socket_type == SOCK_BOOLEAN;
+  }
+  if (prop_type == "str") {
+    return socket_type == SOCK_STRING;
+  }
+  if (prop_type == "list" || prop_type == "tuple") {
+    return socket_type == SOCK_VECTOR || socket_type == SOCK_RGBA || socket_type == SOCK_INT_VECTOR;
+  }
+
+  return true;
+}
+
+static wmOperatorStatus node_property_send_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  SpaceNode *snode = CTX_wm_space_node(C);
+  ARegion *region = CTX_wm_region(C);
+
+  char data_path[MAX_NAME];
+  char property_name[MAX_IDPROP_NAME];
+
+  RNA_string_get(op->ptr, "data_path", data_path);
+  RNA_string_get(op->ptr, "property_name", property_name);
+
+  if (!data_path[0] || !property_name[0]) {
+    return OPERATOR_CANCELLED;
+  }
+
+  bNode *active_node = snode->edittree ? bke::node_get_active(*snode->edittree) : nullptr;
+  if (!active_node) {
+    BKE_report(op->reports, RPT_ERROR, "No active node found");
+    return OPERATOR_CANCELLED;
+  }
+
+  bNodePropertyDrag *drag = MEM_new<bNodePropertyDrag>(__func__);
+  drag->data_path = data_path;
+  drag->property_name = property_name;
+  drag->snode = snode;
+  drag->region = region;
+  drag->source_node = active_node;
+  drag->cursor[0] = event->mval[0];
+  drag->cursor[1] = event->mval[1];
+
+  PointerRNA ptr = CTX_data_pointer_get(C, data_path);
+  if (ptr.data) {
+    PropertyRNA *prop = RNA_struct_find_property(&ptr, property_name);
+    if (prop) {
+      int prop_type = RNA_property_type(prop);
+      if (prop_type == PROP_FLOAT) {
+        drag->property_type = "float";
+      }
+      else if (prop_type == PROP_INT) {
+        drag->property_type = "int";
+      }
+      else if (prop_type == PROP_BOOLEAN) {
+        drag->property_type = "bool";
+      }
+      else if (prop_type == PROP_STRING) {
+        drag->property_type = "str";
+      }
+    }
+  }
+
+  printf("NODE_OT_properties_send: Starting - property: %s from %s\n", property_name, data_path);
+
+  op->customdata = drag;
+
+  WM_event_add_modal_handler(C, op);
+
+  ED_workspace_status_text(C, RPT_("Select a node socket to create driver. Press ESC to cancel."));
+
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus node_property_send_modal(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  bNodePropertyDrag *drag = static_cast<bNodePropertyDrag *>(op->customdata);
+  if (!drag) {
+    return OPERATOR_CANCELLED;
+  }
+
+  SpaceNode *snode_ctx = CTX_wm_space_node(C);
+  ARegion *region_ctx = CTX_wm_region(C);
+
+  if (!snode_ctx || !region_ctx || region_ctx->regiontype != RGN_TYPE_WINDOW) {
+    return OPERATOR_RUNNING_MODAL;
+  }
+
+  float2 cursor;
+  ui::view2d_region_to_view(&region_ctx->v2d, event->mval[0], event->mval[1], &cursor.x, &cursor.y);
+  
+  if (event->type == MOUSEMOVE) {
+    drag->region = region_ctx;
+    node_property_send_highlight(*drag, cursor);
+    drag->cursor[0] = event->mval[0];
+    drag->cursor[1] = event->mval[1];
+  }
+  else if (event->type == LEFTMOUSE && event->val == KM_PRESS) {
+    /* Search for socket in the correct region. */
+    bNodeSocket *sock = ed::space_node::node_find_indicated_socket(
+        *drag->snode, *region_ctx, cursor, SOCK_IN);
+    
+    if (!sock) {
+      sock = drag->hovered_socket;
+    }
+    
+    printf("NODE_OT_properties_send: LEFTMOUSE pressed, hovered_socket=%p, socket_under_mouse=%p\n", 
+           (void*)drag->hovered_socket, (void*)sock);
+
+    if (sock) {
+      printf("NODE_OT_properties_send: Target socket found: %s\n", sock->name);
+      
+      /* Validate type compatibility before creating driver. */
+      if (!socket_type_compatible(drag->property_type, (eNodeSocketDatatype)sock->type)) {
+        BKE_reportf(op->reports, RPT_ERROR, "Property type '%s' is not compatible with socket type", 
+                    drag->property_type.c_str());
+        MEM_delete(drag);
+        return OPERATOR_CANCELLED;
+      }
+      bNode &node = sock->owner_node();
+
+      printf("NODE_OT_properties_send: Creating driver on %s.%s from property %s\n",
+             node.name, sock->name, drag->property_name.c_str());
+
+      /* Получаем источник свойства - активный узел */
+      SpaceNode *snode = CTX_wm_space_node(C);
+      bNode *active_node = snode ? bke::node_get_active(*snode->edittree) : nullptr;
+      
+      printf("NODE_OT_properties_send: Source node: %s\n", active_node ? active_node->name : "nullptr");
+      
+      if (!active_node) {
+        printf("NODE_OT_properties_send: ERROR - active_node is nullptr!\n");
+        drag->snode->runtime->highlighted_socket_path.clear();
+        ED_workspace_status_text(C, nullptr);
+        MEM_delete(drag);
+        op->customdata = nullptr;
+        return OPERATOR_CANCELLED;
+      }
+
+      /* Получаем IDProperty напрямую из узла */
+      IDProperty *idprop = active_node->prop ? IDP_GetPropertyFromGroup(active_node->prop, drag->property_name.c_str()) : nullptr;
+      
+      printf("NODE_OT_properties_send: IDProperty found: %p\n", (void*)idprop);
+      if (idprop) {
+        printf("NODE_OT_properties_send: IDProperty type: %d\n", idprop->type);
+        if (idprop->type == IDP_FLOAT) {
+          printf("NODE_OT_properties_send: IDProperty value (float): %f\n", IDP_float_get(idprop));
+        }
+        else if (idprop->type == IDP_INT) {
+          printf("NODE_OT_properties_send: IDProperty value (int): %d\n", IDP_int_get(idprop));
+        }
+        else if (idprop->type == IDP_STRING) {
+          printf("NODE_OT_properties_send: IDProperty value (string): %s\n", IDP_string_get(idprop));
+        }
+      } else {
+        printf("NODE_OT_properties_send: ERROR - IDProperty '%s' not found in node!\n", drag->property_name.c_str());
+      }
+
+      /* Для драйвера используем ID нод-дерева (у узлов нет своего ID) */
+      ID *tree_id = &snode->edittree->id;
+      
+      printf("NODE_OT_properties_send: Tree ID: %s\n", tree_id ? tree_id->name : "nullptr");
+      
+      if (idprop && tree_id) {
+        int sock_index = BLI_findindex(&node.inputs, sock);
+        bool is_input = true;
+        
+        if (sock_index == -1) {
+          printf("NODE_OT_properties_send: ERROR - Socket must be an input socket\n");
+          drag->snode->runtime->highlighted_socket_path.clear();
+          ED_workspace_status_text(C, nullptr);
+          BKE_report(op->reports, RPT_ERROR, "Cannot add driver to an output socket");
+          MEM_delete(drag);
+          op->customdata = nullptr;
+          return OPERATOR_CANCELLED;
+        }
+
+        char socket_path[1024];
+        snprintf(socket_path, sizeof(socket_path), "nodes[\"%s\"].inputs[%d].default_value", 
+                 node.name, sock_index);
+        printf("NODE_OT_properties_send: Socket path: %s\n", socket_path);
+
+        ReportList reports;
+        BKE_reports_init(&reports, RPT_STORE);
+
+        /* Resolve property to check if it's an array (for vector sockets) */
+        PointerRNA id_ptr = RNA_id_pointer_create(tree_id);
+        PointerRNA ptr;
+        PropertyRNA *prop;
+        int array_len = 1;
+        if (RNA_path_resolve_property(&id_ptr, socket_path, &ptr, &prop)) {
+          if (RNA_property_array_check(prop)) {
+            array_len = RNA_property_array_length(&ptr, prop);
+          }
+        }
+        printf("NODE_OT_properties_send: Target property array length: %d\n", array_len);
+
+        int added_drivers_tot = 0;
+        for (int array_idx = 0; array_idx < array_len; array_idx++) {
+          int result = ANIM_add_driver(&reports, tree_id, socket_path, array_idx, 0, DRIVER_TYPE_PYTHON);
+          printf("NODE_OT_properties_send: ANIM_add_driver result for index %d: %d\n", array_idx, result);
+
+          if (result > 0) {
+            AnimData *adt = BKE_animdata_from_id(tree_id);
+            if (adt) {
+              FCurve *fcurve = BKE_fcurve_find(&adt->drivers, socket_path, array_idx);
+              if (fcurve && fcurve->driver) {
+                ChannelDriver *driver = fcurve->driver;
+                driver->type = DRIVER_TYPE_PYTHON;
+
+                /* Clear existing variables if any were generated */
+                if (driver->variables.first) {
+                  DriverVar *dvar, *dvarn;
+                  for (dvar = (DriverVar *)driver->variables.first; dvar; dvar = dvarn) {
+                    dvarn = dvar->next;
+                    driver_free_variable(&driver->variables, dvar);
+                  }
+                }
+
+                DriverVar *var = driver_add_new_variable(driver);
+                if (var) {
+                  var->type = DVAR_TYPE_SINGLE_PROP;
+                  BLI_strncpy(var->name, "var", sizeof(var->name));
+
+                  DriverTarget *target = &var->targets[0];
+                  if (target && drag->source_node) {
+                    /* Use NodeTree ID type. */
+                    target->idtype = (int)GS(tree_id->name);
+                    target->id = tree_id;
+                    
+                    char idprop_path[512];
+                    BLI_snprintf(idprop_path, sizeof(idprop_path), "nodes[\"%s\"][\"%s\"]", 
+                                 drag->source_node->name, drag->property_name.c_str());
+                    
+                    target->rna_path = BLI_strdup(idprop_path);
+                    var->num_targets = 1;
+
+                    BLI_strncpy(driver->expression, "var", sizeof(driver->expression));
+                  }
+                }
+                added_drivers_tot++;
+              }
+            }
+          }
+        }
+
+        if (added_drivers_tot > 0) {
+          printf("NODE_OT_properties_send: Driver setup complete for %d properties.\n", added_drivers_tot);
+          /* Rebuild depsgraph relations — mandatory when adding new drivers. */
+          DEG_relations_tag_update(CTX_data_main(C));
+          /* Tag the node tree ID for animation re-evaluation. */
+          DEG_id_tag_update(tree_id, ID_RECALC_ANIMATION);
+          /* Force node editor to redraw socket driver highlights. */
+          WM_event_add_notifier(C, NC_ANIMATION | ND_FCURVES_ORDER, nullptr);
+          WM_event_add_notifier(C, NC_NODE | NA_EDITED, nullptr);
+          printf("NODE_OT_properties_send: Notifications sent for %s\n", tree_id->name);
+        }
+
+        drag->snode->runtime->highlighted_socket_path.clear();
+        ED_workspace_status_text(C, nullptr);
+        MEM_delete(drag);
+        op->customdata = nullptr;
+        return OPERATOR_FINISHED;
+      }
+    }
+    else {
+      printf("NODE_OT_properties_send: No socket selected\n");
+    }
+  }
+  else if (event->type == RIGHTMOUSE || event->type == EVT_ESCKEY) {
+    node_property_send_cancel(C, op);
+    ED_workspace_status_text(C, nullptr);
+    return OPERATOR_CANCELLED;
+  }
+
+  return OPERATOR_RUNNING_MODAL;
+}
+
+void ed::space_node::NODE_OT_properties_send(wmOperatorType *ot)
+{
+  ot->name = "Send Property to Socket";
+  ot->idname = "NODE_OT_properties_send";
+  ot->description = "Send a custom property to a node socket as a driver";
+
+  ot->invoke = node_property_send_invoke;
+  ot->modal = node_property_send_modal;
+  ot->poll = node_property_send_poll;
+  ot->cancel = node_property_send_cancel;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_BLOCKING;
+
+  RNA_def_string(ot->srna, "data_path", nullptr, MAX_NAME, "Data Path", "Path to the source data");
+  RNA_def_string(ot->srna, "property_name", nullptr, MAX_IDPROP_NAME, "Property Name", "Name of the property");
+}
+
+/** \} */
 
 }  // namespace blender
