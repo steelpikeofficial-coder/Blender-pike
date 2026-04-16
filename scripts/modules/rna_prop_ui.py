@@ -248,12 +248,9 @@ def draw(layout, context, context_member, property_type, *, use_edit=True):
                 props.data_path = context_member
                 props.property_name = key
                 
-                # Only show Send button when in Node Editor
-                space_data = getattr(context, 'space_data', None)
-                if space_data and space_data.type == 'NODE_EDITOR' and space_data.node_tree:
-                    props = operator_row.operator("node.properties_send", text="", icon='FORWARD', emboss=False)
-                    props.data_path = context_member
-                    props.property_name = key
+                props = operator_row.operator("wm.prop_drag_start", text="", icon='FORWARD', emboss=False)
+                props.data_path = context_member
+                props.property_name = key
 
 
 class PropertyPanel:

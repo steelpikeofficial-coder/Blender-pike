@@ -30,6 +30,9 @@
 #include "BKE_main_invariants.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
+#include "BKE_idtype.hh"
+#include "BKE_lib_id.hh"
+#include "BKE_main.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_node_tree_update.hh"
 #include "BKE_screen.hh"
@@ -3139,6 +3142,113 @@ void NODE_OT_insert_offset(wmOperatorType *ot)
 
 }  // namespace ed::space_node
 
+/* Copy socket default value to simple struct for undo. */
+struct SocketValueBackup {
+  int socket_type;
+  float float_value[4];
+  int int_value;
+  char bool_value;
+  char string_value[256];
+};
+
+static SocketValueBackup *socket_value_to_backup(bNodeSocket *sock)
+{
+  if (!sock || !sock->default_value) {
+    return nullptr;
+  }
+
+  SocketValueBackup *backup = MEM_new<SocketValueBackup>(__func__);
+  backup->socket_type = sock->type;
+
+  switch (sock->type) {
+    case SOCK_FLOAT: {
+      bNodeSocketValueFloat *val = (bNodeSocketValueFloat *)sock->default_value;
+      backup->float_value[0] = val->value;
+      break;
+    }
+    case SOCK_INT: {
+      bNodeSocketValueInt *val = (bNodeSocketValueInt *)sock->default_value;
+      backup->int_value = val->value;
+      break;
+    }
+    case SOCK_BOOLEAN: {
+      bNodeSocketValueBoolean *val = (bNodeSocketValueBoolean *)sock->default_value;
+      backup->bool_value = val->value;
+      break;
+    }
+    case SOCK_VECTOR: {
+      bNodeSocketValueVector *val = (bNodeSocketValueVector *)sock->default_value;
+      for (int i = 0; i < 4; i++) {
+        backup->float_value[i] = val->value[i];
+      }
+      break;
+    }
+    case SOCK_RGBA: {
+      bNodeSocketValueRGBA *val = (bNodeSocketValueRGBA *)sock->default_value;
+      for (int i = 0; i < 4; i++) {
+        backup->float_value[i] = val->value[i];
+      }
+      break;
+    }
+    case SOCK_STRING: {
+      bNodeSocketValueString *val = (bNodeSocketValueString *)sock->default_value;
+      BLI_strncpy(backup->string_value, val->value, sizeof(backup->string_value));
+      break;
+    }
+    default:
+      MEM_delete(backup);
+      return nullptr;
+  }
+
+  return backup;
+}
+
+static void restore_socket_value(bNodeSocket *sock, SocketValueBackup *backup)
+{
+  if (!sock || !sock->default_value || !backup) {
+    return;
+  }
+
+  switch (sock->type) {
+    case SOCK_FLOAT: {
+      bNodeSocketValueFloat *val = (bNodeSocketValueFloat *)sock->default_value;
+      val->value = backup->float_value[0];
+      break;
+    }
+    case SOCK_INT: {
+      bNodeSocketValueInt *val = (bNodeSocketValueInt *)sock->default_value;
+      val->value = backup->int_value;
+      break;
+    }
+    case SOCK_BOOLEAN: {
+      bNodeSocketValueBoolean *val = (bNodeSocketValueBoolean *)sock->default_value;
+      val->value = backup->bool_value;
+      break;
+    }
+    case SOCK_VECTOR: {
+      bNodeSocketValueVector *val = (bNodeSocketValueVector *)sock->default_value;
+      for (int i = 0; i < 4; i++) {
+        val->value[i] = backup->float_value[i];
+      }
+      break;
+    }
+    case SOCK_RGBA: {
+      bNodeSocketValueRGBA *val = (bNodeSocketValueRGBA *)sock->default_value;
+      for (int i = 0; i < 4; i++) {
+        val->value[i] = backup->float_value[i];
+      }
+      break;
+    }
+    case SOCK_STRING: {
+      bNodeSocketValueString *val = (bNodeSocketValueString *)sock->default_value;
+      BLI_strncpy(val->value, backup->string_value, sizeof(val->value));
+      break;
+    }
+    default:
+      break;
+  }
+}
+
 /* -------------------------------------------------------------------- */
 /** \name Property Send Operator
  * \brief Send a custom property to a node socket as a driver
@@ -3148,6 +3258,7 @@ struct bNodePropertyDrag {
   std::string data_path;
   std::string property_name;
   std::string property_type;
+  std::string drag_string;
 
   bNodeSocket *hovered_socket = nullptr;
   int2 cursor{0, 0};
@@ -3155,31 +3266,183 @@ struct bNodePropertyDrag {
   SpaceNode *snode = nullptr;
   ARegion *region = nullptr;
   bNode *source_node = nullptr;
+
+  struct Backup {
+    std::string rna_path;
+    int array_index;
+    FCurve *fcurve; /* Original fcurve copy (can be NULL). */
+    bool is_ours;   /* True if it was changed in this session. */
+
+    /* Original socket value backup. */
+    bNodeSocket *socket = nullptr;
+    SocketValueBackup *original_value = nullptr; /* Original value backup (for undo). */
+  };
+  blender::Vector<Backup> backups;
+
+  Backup *find_backup(const char *rna_path, int array_index)
+  {
+    for (Backup &b : backups) {
+      if (b.array_index == array_index && b.rna_path == rna_path) {
+        return &b;
+      }
+    }
+    return nullptr;
+  }
 };
 
 static bool node_property_send_poll(bContext *C)
 {
-  if (!ED_operator_node_editable(C)) {
-    return false;
+  bool result = false;
+  /* Allow poll to pass if we are in a Node Editor... */
+  if (CTX_wm_space_node(C)) {
+    result = ED_operator_node_editable(C);
   }
-  return true;
+  else {
+    /* ...or if we are invoking this from another editor (like Properties) 
+     * and a Node Editor exists in the window. */
+    if (CTX_wm_window(C)) {
+      result = true; 
+    }
+  }
+  printf("[DEBUG DROP POLL] Result: %s (Context SpaceNode: %p, Window: %p)\n", 
+         result ? "TRUE" : "FALSE", (void*)CTX_wm_space_node(C), (void*)CTX_wm_window(C));
+  return result;
 }
 
-static void node_property_send_cancel(bContext *C, wmOperator *op)
+static void node_property_send_exit(bContext *C, wmOperator *op, bool restore)
 {
   bNodePropertyDrag *drag = static_cast<bNodePropertyDrag *>(op->customdata);
   if (!drag) {
     return;
   }
 
-  if (drag->snode && drag->snode->runtime) {
-    drag->snode->runtime->highlighted_socket_path.clear();
+  /* Cache snode and edittree pointers while drag is valid. */
+  SpaceNode *snode = drag->snode;
+  bNodeTree *ntree = (snode) ? snode->edittree : nullptr;
+  bool changed = false;
+
+  if (ntree && restore) {
+    ID *tree_id = &ntree->id;
+    AnimData *adt = BKE_animdata_from_id(tree_id);
+    if (adt) {
+      for (bNodePropertyDrag::Backup &b : drag->backups) {
+        if (!b.is_ours) {
+          continue;
+        }
+
+        /* Remove current temporary driver. */
+        FCurve *current = BKE_fcurve_find(&adt->drivers, b.rna_path.c_str(), b.array_index);
+        if (current) {
+          BLI_remlink(&adt->drivers, current);
+          BKE_fcurve_free(current);
+          changed = true;
+        }
+
+        /* Restore original driver state from backup. */
+        if (b.fcurve) {
+          FCurve *restored = BKE_fcurve_copy(b.fcurve);
+          if (restored) {
+            BLI_addtail(&adt->drivers, restored);
+            changed = true;
+          }
+        }
+
+        /* Restore original socket value. */
+        if (b.socket && b.original_value) {
+          restore_socket_value(b.socket, b.original_value);
+          changed = true;
+        }
+      }
+    }
   }
 
-  MEM_delete(drag);
+  if (changed && ntree) {
+    Main *bmain = CTX_data_main(C);
+    DEG_relations_tag_update(bmain);
+    DEG_id_tag_update(&ntree->id, ID_RECALC_ANIMATION);
+    WM_event_add_notifier(C, NC_ANIMATION | ND_FCURVES_ORDER, nullptr);
+    WM_event_add_notifier(C, NC_NODE | NA_EDITED, nullptr);
+  }
+
+  if (snode && snode->runtime) {
+    snode->runtime->highlighted_socket_path.clear();
+  }
+
+  /* Always cleanup backup copies. */
+  for (bNodePropertyDrag::Backup &b : drag->backups) {
+    if (b.fcurve) {
+      BKE_fcurve_free(b.fcurve);
+      b.fcurve = nullptr;
+    }
+    if (b.original_value) {
+      MEM_delete(b.original_value);
+      b.original_value = nullptr;
+    }
+  }
+
+  /* Final cleanup of custom data. */
   op->customdata = nullptr;
+  MEM_delete(drag);
 
   ED_region_tag_redraw(CTX_wm_region(C));
+}
+static void node_property_send_cancel(bContext *C, wmOperator *op)
+{
+  node_property_send_exit(C, op, true);
+}
+
+static bool node_property_send_find_socket(const bContext &C,
+                                           const wmEvent &event,
+                                           bNodePropertyDrag &drag,
+                                           bNodeSocket **r_socket)
+{
+  wmWindow *win = CTX_wm_window(&C);
+  if (!win) return false;
+  
+  bScreen *screen = WM_window_get_active_screen(win);
+  ScrArea *area = BKE_screen_find_area_xy(screen, SPACE_NODE, event.xy);
+  if (!area) {
+    return false;
+  }
+  
+  ARegion *region = BKE_area_find_region_xy(area, RGN_TYPE_WINDOW, event.xy);
+  if (!region) {
+    return false;
+  }
+
+  SpaceNode *snode = (SpaceNode *)area->spacedata.first;
+  if (!snode || !snode->edittree) {
+    return false;
+  }
+
+  int mval[2];
+  mval[0] = event.xy[0] - region->winrct.xmin;
+  mval[1] = event.xy[1] - region->winrct.ymin;
+
+  float2 cursor;
+  ui::view2d_region_to_view(&region->v2d, mval[0], mval[1], &cursor.x, &cursor.y);
+  
+  drag.region = region;
+  drag.snode = snode;
+  drag.cursor[0] = mval[0];
+  drag.cursor[1] = mval[1];
+
+  bNodeSocket *sock = ed::space_node::node_find_indicated_socket(*snode, *region, cursor, SOCK_IN);
+  if (!sock) {
+    drag.hovered_socket = nullptr;
+    snode->runtime->highlighted_socket_path.clear();
+    if (r_socket) {
+      *r_socket = nullptr;
+    }
+    return false;
+  }
+
+  drag.hovered_socket = sock;
+  snode->runtime->highlighted_socket_path = sock->identifier;
+  if (r_socket) {
+    *r_socket = sock;
+  }
+  return true;
 }
 
 static void node_property_send_highlight(bNodePropertyDrag &drag, const float2 &cursor)
@@ -3374,7 +3637,7 @@ static wmOperatorStatus node_property_send_modal(bContext *C, wmOperator *op, co
       
       if (idprop && tree_id) {
         int sock_index = BLI_findindex(&node.inputs, sock);
-        bool is_input = true;
+        /* bool is_input = true; */
         
         if (sock_index == -1) {
           printf("NODE_OT_properties_send: ERROR - Socket must be an input socket\n");
@@ -3493,15 +3756,489 @@ void ed::space_node::NODE_OT_properties_send(wmOperatorType *ot)
   ot->idname = "NODE_OT_properties_send";
   ot->description = "Send a custom property to a node socket as a driver";
 
+  ot->exec = nullptr;
   ot->invoke = node_property_send_invoke;
   ot->modal = node_property_send_modal;
-  ot->poll = node_property_send_poll;
   ot->cancel = node_property_send_cancel;
+  ot->poll = node_property_send_poll;
 
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_BLOCKING;
 
   RNA_def_string(ot->srna, "data_path", nullptr, MAX_NAME, "Data Path", "Path to the source data");
   RNA_def_string(ot->srna, "property_name", nullptr, MAX_IDPROP_NAME, "Property Name", "Name of the property");
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Property Drop To Socket Operator (WM Drag & Drop)
+ * \brief Drop operator for receiving a custom property drag and creating a driver on a node socket.
+ * Registered as a drop box in the Node Editor.
+ *
+ * Payload string format: "ID_TYPE_SHORT:ID_NAME:PROP_NAME"
+ * Examples:
+ *   "OB:Cube:mySpeed"       - Object custom property
+ *   "MA:Material.001:factor" - Material custom property
+ *   "NT:MyNodeTree:value"   - NodeTree custom property
+ * \{ */
+
+/** Parse payload string "ID_TYPE:ID_NAME:PROP_NAME" into parts. */
+static bool prop_drag_string_parse(const std::string &s,
+                                   std::string &r_id_type,
+                                   std::string &r_id_name,
+                                   std::string &r_prop_name)
+{
+  size_t p1 = s.find(':');
+  if (p1 == std::string::npos) {
+    return false;
+  }
+  size_t p2 = s.find(':', p1 + 1);
+  if (p2 == std::string::npos) {
+    return false;
+  }
+  r_id_type = s.substr(0, p1);
+  r_id_name = s.substr(p1 + 1, p2 - p1 - 1);
+  r_prop_name = s.substr(p2 + 1);
+  return !r_id_type.empty() && !r_id_name.empty() && !r_prop_name.empty();
+}
+
+/** Resolve ID from type short name (e.g. "OB" -> ID_OB) and name. */
+static ID *prop_drag_resolve_id(Main *bmain,
+                                const std::string &id_type_str,
+                                const std::string &id_name)
+{
+  /* BKE_idtype_idcode_from_name() accepts full type names or 2-letter codes. */
+  short idcode = BKE_idtype_idcode_from_name(id_type_str.c_str());
+  printf("[DEBUG DROP] prop_drag_resolve_id: code=%d for '%s'\n", (int)idcode, id_type_str.c_str());
+  if (idcode == 0) {
+    /* ... existing search ... */
+  }
+  
+  ID *res = BKE_libblock_find_name(bmain, idcode, id_name.c_str());
+  if (res) return res;
+
+  printf("[DEBUG DROP] prop_drag_resolve_id: FAILED BKE_libblock_find_name. Trying exhaustive search in all IDs...\n");
+  /* Exhaustive search as a fallback. */
+  MainListsArray lbarray = BKE_main_lists_get(*bmain);
+  for (ListBase *lb : lbarray) {
+    for (ID *id = (ID *)lb->first; id; id = (ID *)id->next) {
+      if (id->name + 2 == id_name) {
+         printf("[DEBUG DROP] prop_drag_resolve_id: FOUND via exhaustive search: %s (type=%d)\n", id->name, (int)GS(id->name));
+         return id;
+      }
+    }
+  }
+
+  return nullptr;
+}
+
+static wmOperatorStatus node_prop_drop_to_socket_exec(bContext *C, wmOperator *op)
+{
+  printf("[DEBUG DROP EXEC] BEGIN\n");
+  bNodePropertyDrag *drag_data = static_cast<bNodePropertyDrag *>(op->customdata);
+  SpaceNode *snode = (drag_data) ? drag_data->snode : CTX_wm_space_node(C);
+
+  if (!snode) {
+    /* Fallback search... */
+    wmWindow *win = CTX_wm_window(C);
+    bScreen *screen = WM_window_get_active_screen(win);
+    for (ScrArea *area = (ScrArea *)screen->areabase.first; area; area = (ScrArea *)area->next) {
+      if (area->spacetype == SPACE_NODE) {
+        snode = (SpaceNode *)area->spacedata.first;
+        if (snode && snode->edittree) {
+           break;
+        }
+      }
+    }
+  }
+
+  if (!snode || !snode->edittree) {
+    printf("[DEBUG DROP EXEC] FAILED: No SpaceNode found.\n");
+    return OPERATOR_CANCELLED;
+  }
+
+  /* Read parameters filled by drop box copy function. */
+  char drag_string_buf[512];
+  char socket_node_name[MAX_NAME];
+  char socket_identifier[MAX_NAME];
+
+  RNA_string_get(op->ptr, "drag_string", drag_string_buf);
+  RNA_string_get(op->ptr, "socket_node_name", socket_node_name);
+  RNA_string_get(op->ptr, "socket_identifier", socket_identifier);
+
+  if (!drag_string_buf[0] || !socket_node_name[0] || !socket_identifier[0]) {
+    BKE_report(op->reports, RPT_ERROR, "NODE_OT_prop_drop_to_socket: missing parameters");
+    return OPERATOR_CANCELLED;
+  }
+
+  std::string id_type_str, id_name_str, prop_name_str;
+  if (!prop_drag_string_parse(drag_string_buf, id_type_str, id_name_str, prop_name_str)) {
+    BKE_reportf(op->reports,
+                RPT_ERROR,
+                "NODE_OT_prop_drop_to_socket: invalid drag string '%s'",
+                drag_string_buf);
+    return OPERATOR_CANCELLED;
+  }
+
+  /* Resolve source ID block. */
+  Main *bmain = CTX_data_main(C);
+  printf("[DEBUG DROP EXEC] Resolving ID: name='%s', type='%s'\n", id_name_str.c_str(), id_type_str.c_str());
+  ID *source_id = prop_drag_resolve_id(bmain, id_type_str, id_name_str);
+  if (!source_id) {
+    printf("[DEBUG DROP EXEC] FAILED to resolve ID. Searching all lists...\n");
+    BKE_reportf(op->reports,
+                RPT_ERROR,
+                "NODE_OT_prop_drop_to_socket: cannot find ID '%s' of type '%s'",
+                id_name_str.c_str(),
+                id_type_str.c_str());
+    return OPERATOR_CANCELLED;
+  }
+  printf("[DEBUG DROP EXEC] Resolved ID: %p (name=%s)\n", (void*)source_id, source_id->name);
+
+  /* Find target node and socket in the edit tree. */
+  bNodeTree *ntree = snode->edittree;
+  bNode *target_node = nullptr;
+  bNodeSocket *target_socket = nullptr;
+
+  for (bNode *node : ntree->all_nodes()) {
+    if (STREQ(node->name, socket_node_name)) {
+      target_node = node;
+      break;
+    }
+  }
+  if (!target_node) {
+    BKE_reportf(op->reports, RPT_ERROR, "Cannot find node '%s'", socket_node_name);
+    return OPERATOR_CANCELLED;
+  }
+  printf("[DEBUG DROP EXEC] Target Node Found: %s\n", target_node->name);
+
+  for (bNodeSocket *sock = (bNodeSocket *)target_node->inputs.first; sock; sock = sock->next) {
+    if (STREQ(sock->identifier, socket_identifier)) {
+      target_socket = sock;
+      break;
+    }
+  }
+  if (!target_socket) {
+    BKE_reportf(op->reports,
+                RPT_ERROR,
+                "Cannot find input socket '%s' on node '%s'",
+                socket_identifier,
+                socket_node_name);
+    return OPERATOR_CANCELLED;
+  }
+
+  /* Build RNA path for the socket default_value on the node tree. */
+  int sock_index = BLI_findindex(&target_node->inputs, target_socket);
+  char socket_rna_path[1024];
+  BLI_snprintf(socket_rna_path,
+               sizeof(socket_rna_path),
+               "nodes[\"%s\"].inputs[%d].default_value",
+               target_node->name,
+               sock_index);
+  printf("[DEBUG DROP EXEC] Socket RNA Path: '%s'\n", socket_rna_path);
+  ID *tree_id = &ntree->id;
+  printf("[DEBUG DROP EXEC] Tree ID: '%s' (type=%d)\n", tree_id->name, (int)GS(tree_id->name));
+
+  /* Determine array length (vector sockets etc). */
+  int array_len = 1;
+  {
+    PointerRNA id_ptr = RNA_id_pointer_create(tree_id);
+    PointerRNA ptr;
+    PropertyRNA *prop;
+    if (RNA_path_resolve_property(&id_ptr, socket_rna_path, &ptr, &prop)) {
+      if (RNA_property_array_check(prop)) {
+        array_len = RNA_property_array_length(&ptr, prop);
+      }
+    }
+  }
+
+  /* Build source RNA path for driver variable: ID["prop_name"] */
+  char source_rna_path[512];
+  BLI_snprintf(source_rna_path, sizeof(source_rna_path), "[\"%s\"]", prop_name_str.c_str());
+
+  /* Create drivers for each component. */
+  ReportList reports;
+  BKE_reports_init(&reports, RPT_STORE);
+
+  bool toggle = RNA_boolean_get(op->ptr, "toggle");
+  bool do_restore = false;
+
+  if (toggle && drag_data) {
+    /* If the first component of this socket was already modified by us, toggle them all back. */
+    bNodePropertyDrag::Backup *b0 = drag_data->find_backup(socket_rna_path, 0);
+    if (b0 && b0->is_ours) {
+      do_restore = true;
+    }
+  }
+
+  int added_drivers_tot = 0;
+  printf("[DEBUG DROP EXEC] Array Length: %d. %s drivers...\n", 
+         array_len, do_restore ? "Restoring" : "Creating");
+
+  for (int array_idx = 0; array_idx < array_len; array_idx++) {
+    AnimData *adt = BKE_animdata_from_id(tree_id);
+
+    if (drag_data) {
+      bNodePropertyDrag::Backup *b = drag_data->find_backup(socket_rna_path, array_idx);
+      if (!b) {
+        /* First time seeing this socket component: create backup. */
+        bNodePropertyDrag::Backup new_b;
+        new_b.rna_path = socket_rna_path;
+        new_b.array_index = array_idx;
+        new_b.fcurve = nullptr;
+        new_b.is_ours = false;
+        new_b.socket = nullptr;
+        new_b.original_value = nullptr;
+
+        /* Save socket reference and original value only for first component. */
+        if (array_idx == 0 && target_socket) {
+          new_b.socket = target_socket;
+          new_b.original_value = socket_value_to_backup(target_socket);
+        }
+
+        if (adt) {
+          FCurve *existing = BKE_fcurve_find(&adt->drivers, socket_rna_path, array_idx);
+          if (existing) {
+            new_b.fcurve = BKE_fcurve_copy(existing);
+          }
+        }
+        drag_data->backups.append(new_b);
+        b = &drag_data->backups.last();
+      }
+
+      if (do_restore) {
+        /* Remove our driver. */
+        if (adt) {
+          FCurve *current = BKE_fcurve_find(&adt->drivers, socket_rna_path, array_idx);
+          if (current) {
+            BLI_remlink(&adt->drivers, current);
+            BKE_fcurve_free(current);
+          }
+          /* Restore original if it existed. */
+          if (b->fcurve) {
+            FCurve *restored = BKE_fcurve_copy(b->fcurve);
+            BLI_addtail(&adt->drivers, restored);
+          }
+        }
+
+        /* Restore original socket value. */
+        if (array_idx == 0 && b->socket && b->original_value) {
+          restore_socket_value(b->socket, b->original_value);
+        }
+
+        b->is_ours = false;
+        added_drivers_tot++; /* Count as success. */
+        continue;
+      }
+      
+      b->is_ours = true;
+    }
+
+    /* Remove existing driver if it exists (either original or from previous click). */
+    if (adt) {
+      FCurve *existing_fcurve = BKE_fcurve_find(&adt->drivers, socket_rna_path, array_idx);
+      if (existing_fcurve) {
+        BLI_remlink(&adt->drivers, existing_fcurve);
+        BKE_fcurve_free(existing_fcurve);
+      }
+    }
+
+    int result = ANIM_add_driver(&reports, tree_id, socket_rna_path, array_idx, 0, DRIVER_TYPE_PYTHON);
+    if (result <= 0) {
+      char *report_str = BKE_reports_string(&reports, RPT_ERROR);
+      if (report_str) {
+        printf("[DEBUG DROP EXEC]   ANIM_add_driver ERROR: %s\n", report_str);
+        MEM_delete(report_str);
+      }
+      continue;
+    }
+
+    /* Important: Fetch AnimData *after* driver creation to ensure we pick it up 
+     * even if it was just created for the very first time. */
+    adt = BKE_animdata_from_id(tree_id);
+    if (!adt) {
+      continue;
+    }
+
+    FCurve *fcurve = BKE_fcurve_find(&adt->drivers, socket_rna_path, array_idx);
+    if (!fcurve || !fcurve->driver) {
+      continue;
+    }
+
+    ChannelDriver *driver = fcurve->driver;
+    driver->type = DRIVER_TYPE_PYTHON;
+
+    /* Clear auto-generated variables. */
+    for (DriverVar *dvar = (DriverVar *)driver->variables.first, *next; dvar; dvar = next) {
+      next = dvar->next;
+      driver_free_variable(&driver->variables, dvar);
+    }
+
+    /* Add a SINGLE_PROP variable pointing to the source custom property. */
+    DriverVar *var = driver_add_new_variable(driver);
+    if (var) {
+      var->type = DVAR_TYPE_SINGLE_PROP;
+      BLI_strncpy(var->name, "var", sizeof(var->name));
+      var->num_targets = 1;
+
+      DriverTarget *target = &var->targets[0];
+      target->idtype = GS(source_id->name);
+      target->id = source_id;
+      target->rna_path = BLI_strdup(source_rna_path);
+
+      printf("[DEBUG DROP EXEC]   Driver Variable Added: target_id=%s, target_path=%s\n", target->id->name, target->rna_path);
+
+      BLI_strncpy(driver->expression, "var", sizeof(driver->expression));
+      added_drivers_tot++;
+    }
+  }
+  printf("[DEBUG DROP EXEC] FINISHED. Total drivers added: %d\n", added_drivers_tot);
+
+  BKE_reports_free(&reports);
+
+  if (added_drivers_tot == 0) {
+    BKE_report(op->reports, RPT_ERROR, "Failed to create driver(s)");
+    return OPERATOR_CANCELLED;
+  }
+
+  /* Update. */
+  DEG_relations_tag_update(bmain);
+  DEG_id_tag_update(tree_id, ID_RECALC_ANIMATION);
+  WM_event_add_notifier(C, NC_ANIMATION | ND_FCURVES_ORDER, nullptr);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, nullptr);
+
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus node_prop_drop_to_socket_invoke(bContext *C, wmOperator *op, const wmEvent * /*event*/)
+{
+  char socket_identifier[MAX_NAME];
+  RNA_string_get(op->ptr, "socket_identifier", socket_identifier);
+
+  printf("[DEBUG DROP INVOKE] Start. Socket ID: '%s'\n", socket_identifier);
+
+  /* If socket is already specified, just execute. */
+  if (socket_identifier[0] != '\0') {
+    printf("[DEBUG DROP INVOKE] Socket specified, calling exec.\n");
+    return op->type->exec(C, op);
+  }
+
+  char drag_string_buf[512];
+  RNA_string_get(op->ptr, "drag_string", drag_string_buf);
+  printf("[DEBUG DROP INVOKE] Drag String: '%s'\n", drag_string_buf);
+  if (drag_string_buf[0] == '\0') {
+    printf("[DEBUG DROP INVOKE] Drag string empty, cancelling.\n");
+    return OPERATOR_CANCELLED;
+  }
+
+  bNodePropertyDrag *drag = MEM_new<bNodePropertyDrag>(__func__);
+  drag->drag_string = drag_string_buf;
+
+  op->customdata = drag;
+  WM_event_add_modal_handler(C, op);
+  WM_cursor_modal_set(CTX_wm_window(C), WM_CURSOR_EYEDROPPER);
+  ED_workspace_status_text(C, RPT_("Click node sockets to create drivers. Hold Shift for multiple. Enter/Esc to finish."));
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus node_prop_drop_to_socket_modal(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  bNodePropertyDrag *drag = static_cast<bNodePropertyDrag *>(op->customdata);
+  if (!drag) {
+    return OPERATOR_CANCELLED;
+  }
+
+  if (event->type == MOUSEMOVE) {
+    bNodeSocket *sock = nullptr;
+    if (node_property_send_find_socket(*C, *event, *drag, &sock)) {
+      if (sock) {
+        // printf("[DEBUG DROP MODAL] Hovering socket: %s\n", sock->name);
+      }
+      ED_region_tag_redraw(CTX_wm_region(C));
+    }
+    return OPERATOR_RUNNING_MODAL;
+  }
+
+  if (event->type == LEFTMOUSE && event->val == KM_PRESS) {
+    printf("[DEBUG DROP MODAL] LEFTMOUSE click at {%d, %d}\n", event->xy[0], event->xy[1]);
+    bNodeSocket *sock = nullptr;
+    if (!node_property_send_find_socket(*C, *event, *drag, &sock) || !sock) {
+      printf("[DEBUG DROP MODAL]   No socket found under click.\n");
+      return OPERATOR_RUNNING_MODAL;
+    }
+
+    printf("[DEBUG DROP MODAL]   Target Socket Found: %s\n", sock->name);
+
+    SpaceNode *snode = drag->snode;
+    if (!snode || !snode->edittree) {
+      printf("[DEBUG DROP MODAL] FAILED: No SpaceNode in drag data.\n");
+      return OPERATOR_CANCELLED;
+    }
+
+    bNode &node = sock->owner_node();
+    char socket_node_name[MAX_NAME];
+    char socket_identifier[MAX_NAME];
+    BLI_strncpy(socket_node_name, node.name, sizeof(socket_node_name));
+    BLI_strncpy(socket_identifier, sock->identifier, sizeof(socket_identifier));
+
+    RNA_string_set(op->ptr, "socket_node_name", socket_node_name);
+    RNA_string_set(op->ptr, "socket_identifier", socket_identifier);
+
+    /* Execute the driver creation. */
+    RNA_boolean_set(op->ptr, "toggle", (event->modifier & KM_SHIFT) != 0);
+    const wmOperatorStatus exec_status = op->type->exec(C, op);
+    (void)exec_status;
+    
+    /* If Shift is NOT held, finish after the first assignment. */
+    if (!(event->modifier & KM_SHIFT)) {
+      node_property_send_exit(C, op, false);
+      WM_cursor_modal_restore(CTX_wm_window(C));
+      ED_workspace_status_text(C, nullptr);
+      return OPERATOR_FINISHED;
+    }
+
+    /* Keep running to allow more assignments. */
+    return OPERATOR_RUNNING_MODAL;
+  }
+
+  if (event->type == EVT_ESCKEY || event->type == RIGHTMOUSE) {
+    node_property_send_cancel(C, op);
+    WM_cursor_modal_restore(CTX_wm_window(C));
+    ED_workspace_status_text(C, nullptr);
+    return OPERATOR_FINISHED;
+  }
+  
+  if (event->type == EVT_RETKEY) {
+    node_property_send_exit(C, op, false);
+    WM_cursor_modal_restore(CTX_wm_window(C));
+    ED_workspace_status_text(C, nullptr);
+    return OPERATOR_FINISHED;
+  }
+
+  return OPERATOR_RUNNING_MODAL;
+}
+
+void ed::space_node::NODE_OT_prop_drop_to_socket(wmOperatorType *ot)
+{
+  ot->name = "Drop Property to Socket";
+  ot->idname = "NODE_OT_prop_drop_to_socket";
+  ot->description = "Select a node socket to create a driver from a property";
+
+  ot->exec = node_prop_drop_to_socket_exec;
+  ot->invoke = node_prop_drop_to_socket_invoke;
+  ot->modal = node_prop_drop_to_socket_modal;
+  ot->cancel = node_property_send_cancel;
+  ot->poll = node_property_send_poll;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_BLOCKING;
+
+  RNA_def_boolean(ot->srna, "toggle", false, "Toggle", "Invert assignment if already exists");
+  RNA_def_string(ot->srna, "drag_string", nullptr, 512,
+                 "Drag String", "Encoded source property: 'ID_TYPE:ID_NAME:PROP_NAME'");
+  RNA_def_string(ot->srna, "socket_node_name", nullptr, MAX_NAME,
+                 "Node Name", "Name of the target node");
+  RNA_def_string(ot->srna, "socket_identifier", nullptr, MAX_NAME,
+                 "Socket Identifier", "Identifier of the target input socket");
 }
 
 /** \} */

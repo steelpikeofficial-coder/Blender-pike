@@ -37,6 +37,7 @@
 #include "DNA_screen_types.h"
 #include "DNA_userdef_types.h"
 #include "DNA_windowmanager_types.h"
+#include "BKE_idtype.hh"
 
 #include "BLT_translation.hh"
 
@@ -4217,6 +4218,108 @@ static void WM_OT_stereo3d_set(wmOperatorType *ot)
 /** \} */
 
 /* -------------------------------------------------------------------- */
+/** \name Property Drag Start Operator
+ * \{ */
+
+static wmOperatorStatus wm_prop_drag_start_invoke(bContext *C,
+                                                  wmOperator *op,
+                                                  const wmEvent * /*event*/)
+{
+  char data_path[MAX_NAME];
+  char property_name[MAX_IDPROP_NAME];
+
+  RNA_string_get(op->ptr, "data_path", data_path);
+  RNA_string_get(op->ptr, "property_name", property_name);
+
+  if (!data_path[0] || !property_name[0]) {
+    return OPERATOR_CANCELLED;
+  }
+
+  char *dot = strchr(data_path, '.');
+  if (dot) {
+    *dot = '\0';
+  }
+  
+  PointerRNA ptr = CTX_data_pointer_get(C, data_path);
+  if (ptr.type == nullptr) {
+    PointerRNA ctx_ptr = RNA_pointer_create_discrete(nullptr, RNA_Context, (void *)C);
+    if (!RNA_path_resolve(&ctx_ptr, data_path, &ptr, nullptr)) {
+      ptr.type = nullptr;
+    }
+  }
+  
+  if (dot) {
+    *dot = '.';
+    if (ptr.type != nullptr) {
+      PointerRNA resolved_ptr;
+      if (RNA_path_resolve(&ptr, dot + 1, &resolved_ptr, nullptr)) {
+        ptr = resolved_ptr;
+      } else {
+        ptr.data = nullptr;
+        ptr.owner_id = nullptr;
+        ptr.type = nullptr;
+      }
+    }
+  }
+
+  if (!ptr.data || !ptr.owner_id) {
+    return OPERATOR_CANCELLED;
+  }
+
+  ID *id = ptr.owner_id;
+  char drag_string[512];
+  /* ID name has 2 characters prefix (e.g. "OBCube"). We need the type separate if we parse it,
+   * but wait! If we construct it with id->name we can just use the short code.
+   * e.g. BKE_idtype_idcode_to_name(GS(id->name))
+   */
+  const char *id_type_name = BKE_idtype_idcode_to_name(GS(id->name));
+  if (!id_type_name) {
+      id_type_name = ""; /* Fallback */
+  }
+
+  /* id->name+2 gives the exact name without the two-char prefix. */
+  BLI_snprintf(drag_string, sizeof(drag_string), "%s:%s:%s",
+               id_type_name, id->name + 2, property_name);
+
+  printf("[DEBUG DRAG START] ID: '%s', Type: '%s', Prop: '%s'\n", id->name, id_type_name, property_name);
+  printf("[DEBUG DRAG START] Generated string: '%s'\n", drag_string);
+
+  wmOperatorType *ot = WM_operatortype_find("NODE_OT_prop_drop_to_socket", false);
+  if (ot == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+
+  PointerRNA props = WM_operator_properties_create_ptr(ot);
+  RNA_string_set(&props, "drag_string", drag_string);
+  /* Ensure we start in picker mode (clear any previous target info). */
+  RNA_string_set(&props, "socket_node_name", "");
+  RNA_string_set(&props, "socket_identifier", "");
+
+  printf("[DEBUG DRAG START] Calling NODE_OT_prop_drop_to_socket...\n");
+  const wmOperatorStatus retval = WM_operator_name_call_ptr(
+      C, ot, wm::OpCallContext::InvokeDefault, &props, nullptr);
+  printf("[DEBUG DRAG START] Operator call result: %d\n", (int)retval);
+  
+  WM_operator_properties_free(&props);
+  return retval;
+}
+
+static void WM_OT_prop_drag_start(wmOperatorType *ot)
+{
+  ot->name = "Drag Property";
+  ot->idname = "WM_OT_prop_drag_start";
+  ot->description = "Start dragging a custom property for driver assignment";
+
+  ot->invoke = wm_prop_drag_start_invoke;
+  ot->flag = OPTYPE_INTERNAL;
+
+  RNA_def_string(ot->srna, "data_path", nullptr, MAX_NAME, "Data Path", "Path to the source data");
+  RNA_def_string(ot->srna, "property_name", nullptr, MAX_IDPROP_NAME, "Property Name", "Name of the property");
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name Operator Registration & Keymaps
  * \{ */
 
@@ -4268,6 +4371,7 @@ void wm_operatortypes_register()
   WM_operatortype_append(WM_OT_previews_clear);
   WM_operatortype_append(WM_OT_doc_view_manual_ui_context);
   WM_operatortype_append(WM_OT_set_working_color_space);
+  WM_operatortype_append(WM_OT_prop_drag_start);
 
 #ifdef WITH_XR_OPENXR
   wm_xr_operatortypes_register();

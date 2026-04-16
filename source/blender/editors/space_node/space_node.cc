@@ -7,6 +7,7 @@
  */
 
 #include "AS_asset_representation.hh"
+#include <string>
 
 #include "BKE_node_socket_value.hh"
 #include "BLI_listbase.h"
@@ -40,6 +41,7 @@
 #include "BKE_node_runtime.hh"
 #include "BKE_node_tree_zones.hh"
 #include "BKE_screen.hh"
+#include "BKE_wm_runtime.hh"
 
 #include "BLT_translation.hh"
 
@@ -954,8 +956,9 @@ static void node_main_region_init(wmWindowManager *wm, ARegion *region)
 
   /* add drop boxes */
   lb = WM_dropboxmap_find("Node Editor", SPACE_NODE, RGN_TYPE_WINDOW);
-
   WM_event_add_dropbox_handler(&region->runtime->handlers, lb);
+  printf("[DEBUG DROP] node_main_region_init: region=%p, handlers=%p, lb=%p, count=%d\n", 
+         (void*)region, (void*)&region->runtime->handlers, (void*)lb, lb ? BLI_listbase_count(lb) : -1);
 
   /* The backdrop image gizmo needs to change together with the view. So always refresh gizmos on
    * region size changes. */
@@ -1256,10 +1259,159 @@ static std::string node_panel_drop_tooltip(bContext * /*C*/,
   return fmt::format(fmt::runtime(TIP_("Add \"{}\" Panel")), panel->name);
 }
 
+/* Custom Property Drop (from dragging properties in Properties Editor) */
+static bool node_prop_drop_poll(bContext *C, wmDrag *drag, const wmEvent *event)
+{
+  printf("[DEBUG DROP POLL] ENTER node_prop_drop_poll\n");
+  if (drag->type != WM_DRAG_STRING) {
+    return false;
+  }
+  if (!drag->poin) {
+    return false;
+  }
+  const char *str = static_cast<const std::string *>(drag->poin)->c_str();
+
+  /* Quick format check. */
+  const char *p1 = strchr(str, ':');
+  if (!p1) return false;
+  const char *p2 = strchr(p1 + 1, ':');
+  if (!p2) return false;
+
+  wmWindow *win = CTX_wm_window(C);
+  if (!win) return false;
+  bScreen *screen = WM_window_get_active_screen(win);
+  ScrArea *area = BKE_screen_find_area_xy(screen, SPACE_NODE, event->xy);
+  if (!area) return false;
+  ARegion *region = BKE_area_find_region_xy(area, RGN_TYPE_WINDOW, event->xy);
+  if (!region) return false;
+  
+  SpaceNode *snode = (SpaceNode *)area->spacedata.first;
+  if (!snode || !snode->edittree) return false;
+
+  int mval[2];
+  mval[0] = event->xy[0] - region->winrct.xmin;
+  mval[1] = event->xy[1] - region->winrct.ymin;
+
+  float2 cursor;
+  ui::view2d_region_to_view(&region->v2d, mval[0], mval[1], &cursor.x, &cursor.y);
+  printf("[DEBUG DROP POLL] Cursor View: {%f, %f}, Region: {%d, %d}\n", cursor.x, cursor.y, mval[0], mval[1]);
+  
+  bNodeSocket *sock = ed::space_node::node_find_indicated_socket(*snode, *region, cursor, SOCK_IN);
+  if (sock) {
+    snode->runtime->highlighted_socket_path = sock->identifier;
+    printf("[DEBUG DROP POLL] SUCCESS: Hovering over socket: %s (node: %s)\n", sock->name, sock->owner_node().name);
+    return true;
+  }
+
+  printf("[DEBUG DROP POLL] FAILED: No socket found at view coordinates.\n");
+  
+  /* If not over a socket, check if it is over a node. */
+  bNode *node = ed::space_node::node_under_mouse_get(*snode, cursor);
+  if (node) {
+    snode->runtime->highlighted_socket_path.clear();
+    printf("[DEBUG DROP POLL] Hovering over node: %s\n", node->name);
+    return true;
+  }
+
+  snode->runtime->highlighted_socket_path.clear();
+  return false;
+}
+
+static void node_prop_drop_copy(bContext *C, wmDrag *drag, wmDropBox *drop)
+{
+  if (!drag->poin) {
+    return;
+  }
+  const char *str = static_cast<const std::string *>(drag->poin)->c_str();
+  RNA_string_set(drop->ptr, "drag_string", str);
+
+  wmWindow *win = CTX_wm_window(C);
+  if (!win) return;
+  bScreen *screen = WM_window_get_active_screen(win);
+  ScrArea *area = BKE_screen_find_area_xy(screen, SPACE_NODE, win->runtime->eventstate->xy);
+  if (!area) return;
+  ARegion *region = BKE_area_find_region_xy(area, RGN_TYPE_WINDOW, win->runtime->eventstate->xy);
+  if (!region) return;
+  SpaceNode *snode = (SpaceNode *)area->spacedata.first;
+  if (!snode) return;
+
+  if (snode && region && win && win->runtime->eventstate) {
+    int mval[2];
+    mval[0] = win->runtime->eventstate->xy[0] - region->winrct.xmin;
+    mval[1] = win->runtime->eventstate->xy[1] - region->winrct.ymin;
+
+    float2 cursor;
+    ui::view2d_region_to_view(&region->v2d, mval[0], mval[1], &cursor.x, &cursor.y);
+    
+    bNodeSocket *sock = ed::space_node::node_find_indicated_socket(*snode, *region, cursor, SOCK_IN);
+    if (sock) {
+      RNA_string_set(drop->ptr, "socket_node_name", sock->owner_node().name);
+      RNA_string_set(drop->ptr, "socket_identifier", sock->identifier);
+      printf("[DEBUG DROP COPY] Found socket %s on node %s\n", sock->name, sock->owner_node().name);
+    }
+    else {
+      /* If no socket, try to find the node itself. */
+      bNode *node = ed::space_node::node_under_mouse_get(*snode, cursor);
+      if (node) {
+        RNA_string_set(drop->ptr, "socket_node_name", node->name);
+        RNA_string_set(drop->ptr, "socket_identifier", "");
+        printf("[DEBUG DROP COPY] Found node %s\n", node->name);
+      }
+    }
+    snode->runtime->highlighted_socket_path.clear();
+  }
+}
+
+static std::string node_prop_drop_tooltip(bContext *C,
+                                          wmDrag *drag,
+                                          const int xy[2],
+                                          wmDropBox * /*drop*/)
+{
+  const char *str = static_cast<const std::string *>(drag->poin)->c_str();
+
+  wmWindow *win = CTX_wm_window(C);
+  if (!win) return "";
+  bScreen *screen = WM_window_get_active_screen(win);
+  ScrArea *area = BKE_screen_find_area_xy(screen, SPACE_NODE, xy);
+  if (!area) return "";
+  ARegion *region = BKE_area_find_region_xy(area, RGN_TYPE_WINDOW, xy);
+  if (!region) return "";
+  SpaceNode *snode = (SpaceNode *)area->spacedata.first;
+  if (!snode) return "";
+
+  int mval[2];
+  mval[0] = xy[0] - region->winrct.xmin;
+  mval[1] = xy[1] - region->winrct.ymin;
+  float2 cursor;
+  ui::view2d_region_to_view(&region->v2d, mval[0], mval[1], &cursor.x, &cursor.y);
+
+  const char *p1 = strchr(str, ':');
+  if (p1) {
+    const char *p2 = strchr(p1 + 1, ':');
+    if (p2) {
+      const char *prop_name = p2 + 1;
+      bNodeSocket *sock = ed::space_node::node_find_indicated_socket(*snode, *region, cursor, SOCK_IN);
+      if (sock) {
+        return fmt::format("Add Driver: {} -> {} ({})", prop_name, sock->name, sock->owner_node().name);
+      }
+      bNode *node = ed::space_node::node_under_mouse_get(*snode, cursor);
+      if (node) {
+        return fmt::format("Add Driver: {} to node {}", prop_name, node->name);
+      }
+    }
+  }
+  return "Add Driver from Property";
+}
+
 /* this region dropbox definition */
 static void node_dropboxes()
 {
+  printf("[DEBUG DROP] node_dropboxes CALLED\n");
   ListBaseT<wmDropBox> *lb = WM_dropboxmap_find("Node Editor", SPACE_NODE, RGN_TYPE_WINDOW);
+  printf("[DEBUG DROP]   lb=%p before add\n", (void*)lb);
+
+
+  printf("[DEBUG DROP]   lb count after add: %d\n", BLI_listbase_count(lb));
 
   WM_dropbox_add(lb,
                  "NODE_OT_add_object",

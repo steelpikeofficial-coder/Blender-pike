@@ -646,6 +646,8 @@ void NODE_OT_link_drag_operation_test(wmOperatorType *ot);
 
 /* `node_relationships.cc` - Property Send Operator */
 void NODE_OT_properties_send(wmOperatorType *ot);
+/* `node_relationships.cc` - Property Drop To Socket (WM Drag & Drop) */
+void NODE_OT_prop_drop_to_socket(wmOperatorType *ot);
 
 /* `add_menu_assets.cc` */
 
