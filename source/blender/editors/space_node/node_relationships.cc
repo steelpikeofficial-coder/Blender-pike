@@ -11,6 +11,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "DNA_array_utils.hh"
+#include "DNA_ID.h"
 #include "DNA_node_types.h"
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
@@ -3782,10 +3783,18 @@ void ed::space_node::NODE_OT_properties_send(wmOperatorType *ot)
  *   "NT:MyNodeTree:value"   - NodeTree custom property
  * \{ */
 
-/** Parse payload string "ID_TYPE:ID_NAME:PROP_NAME" into parts. */
+/** Parse payload string into parts.
+ *
+ * Two formats are supported:
+ *   "ID_TYPE:ID_NAME:PROP_NAME"              - property directly on an ID block
+ *   "ID_TYPE:ID_NAME:NODE_NAME:PROP_NAME"    - property on a node inside a NodeTree
+ *
+ * r_node_name is set to empty string when the property is directly on the ID.
+ */
 static bool prop_drag_string_parse(const std::string &s,
                                    std::string &r_id_type,
                                    std::string &r_id_name,
+                                   std::string &r_node_name,
                                    std::string &r_prop_name)
 {
   size_t p1 = s.find(':');
@@ -3798,7 +3807,18 @@ static bool prop_drag_string_parse(const std::string &s,
   }
   r_id_type = s.substr(0, p1);
   r_id_name = s.substr(p1 + 1, p2 - p1 - 1);
-  r_prop_name = s.substr(p2 + 1);
+
+  /* Check for optional 4th field (node name). */
+  size_t p3 = s.find(':', p2 + 1);
+  if (p3 != std::string::npos) {
+    r_node_name = s.substr(p2 + 1, p3 - p2 - 1);
+    r_prop_name = s.substr(p3 + 1);
+  }
+  else {
+    r_node_name.clear();
+    r_prop_name = s.substr(p2 + 1);
+  }
+
   return !r_id_type.empty() && !r_id_name.empty() && !r_prop_name.empty();
 }
 
@@ -3807,24 +3827,65 @@ static ID *prop_drag_resolve_id(Main *bmain,
                                 const std::string &id_type_str,
                                 const std::string &id_name)
 {
-  /* BKE_idtype_idcode_from_name() accepts full type names or 2-letter codes. */
-  short idcode = BKE_idtype_idcode_from_name(id_type_str.c_str());
+  /* BKE_idtype_idcode_from_name() can assert in debug builds when given invalid input.
+   * Since the drag payload can be malformed (or come from older versions), guard it.
+   */
+  if (id_type_str.empty() || id_type_str.size() > 64) {
+    return nullptr;
+  }
+
+  /* The drag payload encodes the ID type as a 2-letter code taken directly from id->name[0..1]
+   * (e.g. "OB", "MA", "NT").  This is NOT the human-readable type name that
+   * BKE_idtype_idcode_from_name() expects ("Object", "NodeTree", …).
+   *
+   * The correct way to turn a 2-letter code back into a short idcode is the GS() macro,
+   * which simply packs the two chars into a short integer — exactly what id->name stores.
+   * We then validate the result with BKE_idtype_idcode_is_valid() before using it, which
+   * is safe in debug builds (no assert).
+   */
+  short idcode = 0;
+  if (id_type_str.size() == 2 &&
+      (id_type_str[0] >= 'A' && id_type_str[0] <= 'Z') &&
+      (id_type_str[1] >= 'A' && id_type_str[1] <= 'Z'))
+  {
+    /* GS() packs two chars into a short — the same encoding id->name uses. */
+    const short candidate = GS(id_type_str.c_str());
+    if (BKE_idtype_idcode_is_valid(candidate)) {
+      idcode = candidate;
+    }
+  }
+
   printf("[DEBUG DROP] prop_drag_resolve_id: code=%d for '%s'\n", (int)idcode, id_type_str.c_str());
   if (idcode == 0) {
-    /* ... existing search ... */
+    printf("[DEBUG DROP] prop_drag_resolve_id: unknown/invalid 2-letter code '%s'\n",
+           id_type_str.c_str());
   }
   
   ID *res = BKE_libblock_find_name(bmain, idcode, id_name.c_str());
   if (res) return res;
 
-  printf("[DEBUG DROP] prop_drag_resolve_id: FAILED BKE_libblock_find_name. Trying exhaustive search in all IDs...\n");
-  /* Exhaustive search as a fallback. */
-  MainListsArray lbarray = BKE_main_lists_get(*bmain);
-  for (ListBase *lb : lbarray) {
-    for (ID *id = (ID *)lb->first; id; id = (ID *)id->next) {
-      if (id->name + 2 == id_name) {
-         printf("[DEBUG DROP] prop_drag_resolve_id: FOUND via exhaustive search: %s (type=%d)\n", id->name, (int)GS(id->name));
-         return id;
+  /* BKE_libblock_find_name only searches top-level (non-embedded) ID blocks.
+   * Embedded NodeTrees (e.g. a Shader NodeTree inside a Material) are stored as
+   * ma->nodetree / ob->nodetree / etc. and carry ID_FLAG_EMBEDDED_DATA — they are
+   * NOT in bmain->nodetrees.  Search for them by walking every ID in bmain and
+   * checking whether it owns an embedded NodeTree with the requested name.
+   */
+  if (idcode == ID_NT) {
+    printf("[DEBUG DROP] prop_drag_resolve_id: searching embedded NodeTrees for '%s'...\n",
+           id_name.c_str());
+    MainListsArray lbarray = BKE_main_lists_get(*bmain);
+    for (ListBase *lb : lbarray) {
+      for (ID *owner = static_cast<ID *>(lb->first); owner;
+           owner = static_cast<ID *>(owner->next))
+      {
+        /* node_tree_from_id() returns the embedded nodetree for any ID type that has one. */
+        bNodeTree *ntree = bke::node_tree_from_id(owner);
+        if (ntree && (ntree->id.name + 2 == id_name)) {
+          printf("[DEBUG DROP] prop_drag_resolve_id: FOUND embedded NodeTree '%s' in owner '%s'\n",
+                 ntree->id.name,
+                 owner->name);
+          return &ntree->id;
+        }
       }
     }
   }
@@ -3871,8 +3932,8 @@ static wmOperatorStatus node_prop_drop_to_socket_exec(bContext *C, wmOperator *o
     return OPERATOR_CANCELLED;
   }
 
-  std::string id_type_str, id_name_str, prop_name_str;
-  if (!prop_drag_string_parse(drag_string_buf, id_type_str, id_name_str, prop_name_str)) {
+  std::string id_type_str, id_name_str, node_name_str, prop_name_str;
+  if (!prop_drag_string_parse(drag_string_buf, id_type_str, id_name_str, node_name_str, prop_name_str)) {
     BKE_reportf(op->reports,
                 RPT_ERROR,
                 "NODE_OT_prop_drop_to_socket: invalid drag string '%s'",
@@ -3952,9 +4013,20 @@ static wmOperatorStatus node_prop_drop_to_socket_exec(bContext *C, wmOperator *o
     }
   }
 
-  /* Build source RNA path for driver variable: ID["prop_name"] */
+  /* Build source RNA path for driver variable.
+   * - Property on a node:  nodes["NodeName"]["prop"]
+   * - Property on an ID:   ["prop"]
+   */
   char source_rna_path[512];
-  BLI_snprintf(source_rna_path, sizeof(source_rna_path), "[\"%s\"]", prop_name_str.c_str());
+  if (!node_name_str.empty()) {
+    BLI_snprintf(source_rna_path, sizeof(source_rna_path),
+                 "nodes[\"%s\"][\"%s\"]",
+                 node_name_str.c_str(), prop_name_str.c_str());
+  }
+  else {
+    BLI_snprintf(source_rna_path, sizeof(source_rna_path), "[\"%s\"]", prop_name_str.c_str());
+  }
+  printf("[DEBUG DROP EXEC] Source RNA path: '%s'\n", source_rna_path);
 
   /* Create drivers for each component. */
   ReportList reports;

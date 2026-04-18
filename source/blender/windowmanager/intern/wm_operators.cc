@@ -32,6 +32,7 @@
 #include "DNA_ID.h"
 #include "DNA_armature_types.h"
 #include "DNA_brush_types.h"
+#include "DNA_node_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
@@ -4268,20 +4269,35 @@ static wmOperatorStatus wm_prop_drag_start_invoke(bContext *C,
 
   ID *id = ptr.owner_id;
   char drag_string[512];
-  /* ID name has 2 characters prefix (e.g. "OBCube"). We need the type separate if we parse it,
-   * but wait! If we construct it with id->name we can just use the short code.
-   * e.g. BKE_idtype_idcode_to_name(GS(id->name))
+  char id_type_code[3] = {id->name[0], id->name[1], '\0'};
+
+  /* Check if the resolved pointer points to a bNode (e.g. when dragging from
+   * Node Editor active node custom properties, context_member = "active_node").
+   * In that case the property lives at nodes["NodeName"]["prop"] on the NodeTree,
+   * not at ["prop"] directly on the ID.  Encode the node name as an extra field:
+   *   "NT:Shader Nodetree:NodeName:prop"   (property on a node)
+   *   "OB:Cube:prop"                        (property directly on an ID)
    */
-  const char *id_type_name = BKE_idtype_idcode_to_name(GS(id->name));
-  if (!id_type_name) {
-      id_type_name = ""; /* Fallback */
+  const char *node_name_for_payload = nullptr;
+  if (ptr.type != nullptr && RNA_struct_is_a(ptr.type, RNA_Node)) {
+    bNode *node = static_cast<bNode *>(ptr.data);
+    if (node && node->name[0]) {
+      node_name_for_payload = node->name;
+    }
   }
 
-  /* id->name+2 gives the exact name without the two-char prefix. */
-  BLI_snprintf(drag_string, sizeof(drag_string), "%s:%s:%s",
-               id_type_name, id->name + 2, property_name);
+  if (node_name_for_payload) {
+    BLI_snprintf(drag_string, sizeof(drag_string), "%s:%s:%s:%s",
+                 id_type_code, id->name + 2, node_name_for_payload, property_name);
+  }
+  else {
+    BLI_snprintf(drag_string, sizeof(drag_string), "%s:%s:%s",
+                 id_type_code, id->name + 2, property_name);
+  }
 
-  printf("[DEBUG DRAG START] ID: '%s', Type: '%s', Prop: '%s'\n", id->name, id_type_name, property_name);
+  printf("[DEBUG DRAG START] ID: '%s', Type: '%s', Prop: '%s', NodeName: '%s'\n",
+         id->name, id_type_code, property_name,
+         node_name_for_payload ? node_name_for_payload : "(none)");
   printf("[DEBUG DRAG START] Generated string: '%s'\n", drag_string);
 
   wmOperatorType *ot = WM_operatortype_find("NODE_OT_prop_drop_to_socket", false);
