@@ -62,6 +62,9 @@
 #include "UI_interface.hh"
 #include "UI_interface_c.hh"
 
+/* For eyedropper_draw_cursor_text_region. */
+#include "../interface/eyedroppers/eyedropper_intern.hh"
+
 /* For accessing Button::rnaprop and Button::rnapoin. */
 #include "../interface/interface_intern.hh"
 
@@ -1134,6 +1137,12 @@ static void draw_draglink_tooltip_deactivate(const ARegion &region, bNodeLinkDra
     nldrag.draw_handle = nullptr;
   }
 }
+
+/* -------------------------------------------------------------------- */
+/** \name Property Drag Tooltip (drawn near cursor) - forward declarations
+ * \{ */
+/* Defined after bNodePropertyDrag struct below. */
+/** \} */
 
 static int node_socket_count_links(const bNodeTree &ntree, const bNodeSocket &socket)
 {
@@ -3275,6 +3284,10 @@ struct bNodePropertyDrag {
   ARegion *region = nullptr;
   bNode *source_node = nullptr;
 
+  /* Tooltip drawn near cursor. */
+  void *tooltip_draw_handle = nullptr;
+  std::string tooltip_text;
+
   struct Backup {
     std::string rna_path;
     int array_index;
@@ -3297,6 +3310,48 @@ struct bNodePropertyDrag {
     return nullptr;
   }
 };
+
+/* -------------------------------------------------------------------- */
+/** \name Property Drag Tooltip (drawn near cursor)
+ * \{ */
+
+static bool prop_drag_tooltip_poll(bContext * /*C*/)
+{
+  return true;
+}
+
+static void prop_drag_tooltip_draw_cb(bContext * /*C*/,
+                                      const int2 &xy,
+                                      const float2 & /*tilt*/,
+                                      void *arg)
+{
+  bNodePropertyDrag *drag = static_cast<bNodePropertyDrag *>(arg);
+  if (!drag->tooltip_text.empty()) {
+    ui::eyedropper_draw_cursor_text_region(xy, drag->tooltip_text.c_str());
+  }
+}
+
+static void prop_drag_tooltip_activate(bNodePropertyDrag &drag)
+{
+  if (!drag.tooltip_draw_handle) {
+    drag.tooltip_draw_handle = WM_paint_cursor_activate(
+        SPACE_TYPE_ANY, RGN_TYPE_ANY,
+        prop_drag_tooltip_poll,
+        prop_drag_tooltip_draw_cb,
+        &drag);
+  }
+}
+
+static void prop_drag_tooltip_deactivate(bNodePropertyDrag &drag)
+{
+  if (drag.tooltip_draw_handle) {
+    WM_paint_cursor_end(static_cast<wmPaintCursor *>(drag.tooltip_draw_handle));
+    drag.tooltip_draw_handle = nullptr;
+  }
+  drag.tooltip_text.clear();
+}
+
+/** \} */
 
 static bool node_property_send_poll(bContext *C)
 {
@@ -3387,6 +3442,9 @@ static void node_property_send_exit(bContext *C, wmOperator *op, bool restore)
       b.original_value = nullptr;
     }
   }
+
+  /* Deactivate tooltip draw callback. */
+  prop_drag_tooltip_deactivate(*drag);
 
   /* Final cleanup of custom data. */
   op->customdata = nullptr;
@@ -4213,6 +4271,9 @@ static wmOperatorStatus node_prop_drop_to_socket_invoke(bContext *C, wmOperator 
   bNodePropertyDrag *drag = MEM_new<bNodePropertyDrag>(__func__);
   drag->drag_string = drag_string_buf;
 
+  /* Activate tooltip paint cursor (works across all editors). */
+  prop_drag_tooltip_activate(*drag);
+
   op->customdata = drag;
   WM_event_add_modal_handler(C, op);
   WM_cursor_modal_set(CTX_wm_window(C), WM_CURSOR_EYEDROPPER);
@@ -4247,6 +4308,16 @@ static wmOperatorStatus node_prop_drop_to_socket_modal(bContext *C, wmOperator *
       status.item(IFACE_("Cancel"), ICON_EVENT_ESC);
     };
 
+    /* Helper lambda to update tooltip near cursor. */
+    auto update_tooltip = [&](const std::string &text) {
+      drag->tooltip_text = text;
+      /* Redraw the current region to show updated tooltip. */
+      ARegion *cur_region = CTX_wm_region(C);
+      if (cur_region) {
+        ED_region_tag_redraw(cur_region);
+      }
+    };
+
     /* Determine what's under the cursor and update cursor/status accordingly. */
     wmWindow *win = CTX_wm_window(C);
     bScreen *screen = WM_window_get_active_screen(win);
@@ -4254,6 +4325,7 @@ static wmOperatorStatus node_prop_drop_to_socket_modal(bContext *C, wmOperator *
 
     if (found_socket && sock) {
       set_normal_status();
+      update_tooltip(std::string(IFACE_("Assign Driver \u2192 ")) + sock->name);
     }
     else if (hover_area && hover_area->spacetype != SPACE_NODE) {
       /* Outside Node Editor — check for animatable button. */
@@ -4272,21 +4344,26 @@ static wmOperatorStatus node_prop_drop_to_socket_modal(bContext *C, wmOperator *
           bool valid_type = (ptype == PROP_FLOAT || ptype == PROP_INT || ptype == PROP_BOOLEAN);
           if (anim && valid_type) {
             set_normal_status();
+            update_tooltip(std::string(IFACE_("Assign Driver \u2192 ")) +
+                           RNA_property_ui_name(hover_but->rnaprop));
           }
           else {
             /* Field doesn't support drivers — stop cursor + warning in status. */
             WM_cursor_modal_set(win, WM_CURSOR_STOP);
             WorkspaceStatus status(C);
             status.item(IFACE_("This field does not support drivers"), ICON_NONE);
+            update_tooltip("");
           }
         }
         else {
           set_normal_status();
+          update_tooltip("");
         }
       }
     }
     else {
       set_normal_status();
+      update_tooltip("");
     }
 
     if (found_socket) {
