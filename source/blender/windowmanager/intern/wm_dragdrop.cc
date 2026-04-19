@@ -504,22 +504,19 @@ static wmDropBox *dropbox_active(bContext *C,
   }
 
   int h_tot = BLI_listbase_count(handlers);
-  printf("[DEBUG DROP]   Iterating over %d handlers (list base address=%p)\n", h_tot, (void*)handlers);
-  int h_idx = 0;
   for (wmEventHandler &handler_base : *handlers) {
-    h_idx++;
     if (handler_base.type == WM_HANDLER_TYPE_DROPBOX) {
       wmEventHandler_Dropbox *handler = reinterpret_cast<wmEventHandler_Dropbox *>(&handler_base);
-      printf("[DEBUG DROP]     Found dropbox handler %p at index %d with %d dropboxes\n", 
-             (void*)handler, h_idx - 1, handler->dropboxes ? BLI_listbase_count(handler->dropboxes) : 0);
       if (handler->dropboxes) {
         for (wmDropBox &drop : *handler->dropboxes) {
           if (drag->drop_state.ui_context) {
             CTX_store_set(C, drag->drop_state.ui_context.get());
           }
 
-          printf("[DEBUG DROP]   Checking dropbox: %s\n", drop.opname);
           if (!drop.poll(C, drag, event)) {
+            /* If the drop's poll fails, don't set the disabled-info. This would be too aggressive.
+             * Instead show it only if the drop box could be used in principle, but the operator
+             * can't be executed. */
             continue;
           }
 
@@ -528,10 +525,9 @@ static wmDropBox *dropbox_active(bContext *C,
             /* Get dropbox tooltip now, #wm_drag_draw_tooltip can use a different draw context. */
             drag->drop_state.tooltip = dropbox_tooltip(C, drag, event->xy, &drop);
             CTX_store_set(C, nullptr);
-            printf("[DEBUG DROP]   SUCCESS matching dropbox: %s\n", drop.opname);
+            printf("[DROPBOX ACTIVE] matched: %s (handlers=%d)\n", drop.opname, h_tot);
             return &drop;
           }
-          printf("[DEBUG DROP]   Operator poll failed for op: %s\n", drop.opname);
 
           /* Attempt to set the disabled hint when the poll fails. Will always be the last hint set
            * when there are multiple failing polls (could allow multiple disabled-hints too). */
@@ -570,8 +566,8 @@ static wmDropBox *wm_dropbox_active(bContext *C, wmDrag *drag, const wmEvent *ev
   if (area) {
     CTX_wm_area_set(C, area);
     ARegion *region = BKE_area_find_region_xy(area, RGN_TYPE_ANY, event->xy);
-    printf("[DEBUG DROP] wm_dropbox_active: area=%d, region_ptr=%p, type=%d, xy={%d, %d}\n", 
-           (int)area->spacetype, (void*)region, region ? region->regiontype : -1, event->xy[0], event->xy[1]);
+    printf("[WM DROPBOX] area type=%d region=%p xy={%d,%d}\n",
+           area->spacetype, (void *)region, event->xy[0], event->xy[1]);
     if (region) {
       CTX_wm_region_set(C, region);
       drop = dropbox_active(C, &region->runtime->handlers, drag, event);
@@ -581,7 +577,6 @@ static wmDropBox *wm_dropbox_active(bContext *C, wmDrag *drag, const wmEvent *ev
       /* Fallback to main region of the area if we are over a sub-region (like sidebar). */
       ARegion *main_region = BKE_area_find_region_type(area, RGN_TYPE_WINDOW);
       if (main_region && main_region != region) {
-        printf("[DEBUG DROP] wm_dropbox_active: checking main region fallback %p\n", (void*)main_region);
         CTX_wm_region_set(C, main_region);
         drop = dropbox_active(C, &main_region->runtime->handlers, drag, event);
       }
@@ -592,20 +587,14 @@ static wmDropBox *wm_dropbox_active(bContext *C, wmDrag *drag, const wmEvent *ev
     }
   }
   else {
-    CTX_wm_area_set(C, nullptr);
-    CTX_wm_region_set(C, nullptr);
-    printf("[DEBUG DROP] wm_dropbox_active: NO AREA found at xy={%d, %d}\n", event->xy[0], event->xy[1]);
+    printf("[WM DROPBOX] no area at xy={%d,%d}\n", event->xy[0], event->xy[1]);
   }
 
   if (!drop) {
     drop = dropbox_active(C, &win->runtime->handlers, drag, event);
   }
 
-  if (drop) {
-     printf("[DEBUG DROP] wm_dropbox_active: FOUND dropbox for op %s\n", drop->opname);
-  }
-
-  /* Restore context to be safe (though it will be cleared at window loop end too). */
+  /* Restore context. */
   CTX_wm_area_set(C, nullptr);
   CTX_wm_region_set(C, nullptr);
 
@@ -624,8 +613,6 @@ static void wm_drop_update_active(bContext *C, wmDrag *drag, const wmEvent *even
   if (event->xy[0] < 0 || event->xy[1] < 0 || event->xy[0] > win_size[0] ||
       event->xy[1] > win_size[1])
   {
-    printf("[DEBUG DROP] wm_drop_update_active: OUT OF BOUNDS! xy={%d, %d}, win={%d, %d}\n",
-           event->xy[0], event->xy[1], win_size[0], win_size[1]);
     return;
   }
 
@@ -681,10 +668,8 @@ void wm_drags_check_ops(bContext *C, const wmEvent *event)
 {
   wmWindowManager *wm = CTX_wm_manager(C);
   if (BLI_listbase_is_empty(&wm->runtime->drags)) {
-     return;
+    return;
   }
-  printf("[DEBUG DROP] wm_drags_check_ops: type=%d, drags=%d\n", 
-         event->type, BLI_listbase_count(&wm->runtime->drags));
 
   bool any_active = false;
   for (wmDrag &drag : wm->runtime->drags) {

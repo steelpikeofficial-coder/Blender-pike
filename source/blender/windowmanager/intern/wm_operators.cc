@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <string>
 
 #include <fmt/format.h>
 
@@ -4295,29 +4296,13 @@ static wmOperatorStatus wm_prop_drag_start_invoke(bContext *C,
                  id_type_code, id->name + 2, property_name);
   }
 
-  printf("[DEBUG DRAG START] ID: '%s', Type: '%s', Prop: '%s', NodeName: '%s'\n",
-         id->name, id_type_code, property_name,
-         node_name_for_payload ? node_name_for_payload : "(none)");
-  printf("[DEBUG DRAG START] Generated string: '%s'\n", drag_string);
+  /* Start a real WM drag with WM_DRAG_STRING so the drop-box system handles
+   * tooltip display, poll highlighting and operator dispatch automatically. */
+  printf("[PROP DRAG START] payload='%s'\n", drag_string);
+  std::string *drag_payload = MEM_new<std::string>(__func__, drag_string);
+  WM_event_start_drag(C, ICON_FORWARD, WM_DRAG_STRING, drag_payload, WM_DRAG_FREE_DATA);
 
-  wmOperatorType *ot = WM_operatortype_find("NODE_OT_prop_drop_to_socket", false);
-  if (ot == nullptr) {
-    return OPERATOR_CANCELLED;
-  }
-
-  PointerRNA props = WM_operator_properties_create_ptr(ot);
-  RNA_string_set(&props, "drag_string", drag_string);
-  /* Ensure we start in picker mode (clear any previous target info). */
-  RNA_string_set(&props, "socket_node_name", "");
-  RNA_string_set(&props, "socket_identifier", "");
-
-  printf("[DEBUG DRAG START] Calling NODE_OT_prop_drop_to_socket...\n");
-  const wmOperatorStatus retval = WM_operator_name_call_ptr(
-      C, ot, wm::OpCallContext::InvokeDefault, &props, nullptr);
-  printf("[DEBUG DRAG START] Operator call result: %d\n", (int)retval);
-  
-  WM_operator_properties_free(&props);
-  return retval;
+  return OPERATOR_FINISHED;
 }
 
 static void WM_OT_prop_drag_start(wmOperatorType *ot)

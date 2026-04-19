@@ -168,6 +168,9 @@ std::optional<Bounds<float2>> node_location_bounds(Span<const bNode *> nodes);
 /** Find the top-most parent shared by all the nodes, or null if no parent contains all nodes. */
 bNode *find_common_parent_node(Span<bNode *> nodes);
 
+/** Register global dropboxes for property drag-and-drop. */
+void register_global_dropboxes();
+
 }  // namespace ed::space_node
 
 }  // namespace blender

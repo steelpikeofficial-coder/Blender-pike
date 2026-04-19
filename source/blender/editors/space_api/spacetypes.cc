@@ -175,6 +175,7 @@ void ED_spacemacros_init()
 
   /* Register dropboxes (can use macros). */
   ui::dropboxes_ui();
+  space_node::register_global_dropboxes();
   for (const std::unique_ptr<SpaceType> &type : BKE_spacetypes_list()) {
     if (type->dropboxes) {
       type->dropboxes();
