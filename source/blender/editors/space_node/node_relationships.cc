@@ -19,6 +19,7 @@
 #include "BLI_easing.h"
 #include "BLI_listbase.h"
 #include "BLI_math_geom.h"
+#include "BLI_rect.h"
 #include "BLI_stack.hh"
 #include "BLI_string.h"
 #include "BLI_vector.hh"
@@ -49,6 +50,7 @@
 #include "RNA_define.hh"
 #include "RNA_prototypes.hh"
 #include "RNA_path.hh"
+#include "RNA_types.hh"
 
 
 #include "WM_api.hh"
@@ -57,6 +59,11 @@
 #include "UI_interface_icons.hh"
 #include "UI_resources.hh"
 #include "UI_view2d.hh"
+#include "UI_interface.hh"
+#include "UI_interface_c.hh"
+
+/* For accessing Button::rnaprop and Button::rnapoin. */
+#include "../interface/interface_intern.hh"
 
 #include "NOD_geo_viewer.hh"
 #include "NOD_node_declaration.hh"
@@ -4233,43 +4240,142 @@ static wmOperatorStatus node_prop_drop_to_socket_modal(bContext *C, wmOperator *
 
   if (event->type == LEFTMOUSE && event->val == KM_PRESS) {
     printf("[DEBUG DROP MODAL] LEFTMOUSE click at {%d, %d}\n", event->xy[0], event->xy[1]);
+
+    /* First try: find a node socket in Node Editor. */
     bNodeSocket *sock = nullptr;
-    if (!node_property_send_find_socket(*C, *event, *drag, &sock) || !sock) {
-      printf("[DEBUG DROP MODAL]   No socket found under click.\n");
+    if (node_property_send_find_socket(*C, *event, *drag, &sock) && sock) {
+      printf("[DEBUG DROP MODAL]   Target Socket Found: %s\n", sock->name);
+
+      SpaceNode *snode = drag->snode;
+      if (!snode || !snode->edittree) {
+        printf("[DEBUG DROP MODAL] FAILED: No SpaceNode in drag data.\n");
+        return OPERATOR_CANCELLED;
+      }
+
+      bNode &node = sock->owner_node();
+      char socket_node_name[MAX_NAME];
+      char socket_identifier[MAX_NAME];
+      BLI_strncpy(socket_node_name, node.name, sizeof(socket_node_name));
+      BLI_strncpy(socket_identifier, sock->identifier, sizeof(socket_identifier));
+
+      RNA_string_set(op->ptr, "socket_node_name", socket_node_name);
+      RNA_string_set(op->ptr, "socket_identifier", socket_identifier);
+
+      RNA_boolean_set(op->ptr, "toggle", (event->modifier & KM_SHIFT) != 0);
+      const wmOperatorStatus exec_status = op->type->exec(C, op);
+      (void)exec_status;
+
+      if (!(event->modifier & KM_SHIFT)) {
+        node_property_send_exit(C, op, false);
+        WM_cursor_modal_restore(CTX_wm_window(C));
+        ED_workspace_status_text(C, nullptr);
+        return OPERATOR_FINISHED;
+      }
       return OPERATOR_RUNNING_MODAL;
     }
 
-    printf("[DEBUG DROP MODAL]   Target Socket Found: %s\n", sock->name);
+    /* Second try: find an animatable button in Properties Editor. */
+    {
+      wmWindow *win = CTX_wm_window(C);
+      if (!win) {
+        printf("[DEBUG DROP MODAL]   No window in context.\n");
+      }
+      else {
+        bScreen *screen = WM_window_get_active_screen(win);
+        printf("[DEBUG DROP MODAL]   Searching area at xy={%d,%d}\n",
+               event->xy[0], event->xy[1]);
 
-    SpaceNode *snode = drag->snode;
-    if (!snode || !snode->edittree) {
-      printf("[DEBUG DROP MODAL] FAILED: No SpaceNode in drag data.\n");
-      return OPERATOR_CANCELLED;
+        /* Use SPACE_TYPE_ANY to find whatever area is under the cursor. */
+        ScrArea *area = BKE_screen_find_area_xy(screen, SPACE_TYPE_ANY, event->xy);
+        printf("[DEBUG DROP MODAL]   Area at xy: %s (type=%d, SPACE_PROPERTIES=%d)\n",
+               area ? "FOUND" : "NULL",
+               area ? area->spacetype : -1,
+               SPACE_PROPERTIES);
+
+        if (area && area->spacetype == SPACE_PROPERTIES) {
+          /* Try RGN_TYPE_WINDOW first, then any region. */
+          ARegion *region = BKE_area_find_region_xy(area, RGN_TYPE_WINDOW, event->xy);
+          if (!region) {
+            /* Fallback: search all regions by rect. */
+            for (ARegion *ar = static_cast<ARegion *>(area->regionbase.first); ar;
+                 ar = ar->next)
+            {
+              if (BLI_rcti_isect_pt_v(&ar->winrct, event->xy)) {
+                region = ar;
+                break;
+              }
+            }
+          }
+          printf("[DEBUG DROP MODAL]   Region: %s (type=%d)\n",
+                 region ? "FOUND" : "NULL",
+                 region ? region->regiontype : -1);
+          if (region) {
+            ui::Button *but = ui::but_find_mouse_over(region, event);
+            printf("[DEBUG DROP MODAL]   Button: %s rnaprop=%s\n",
+                   but ? "FOUND" : "NULL",
+                   (but && but->rnaprop) ? RNA_property_identifier(but->rnaprop) : "none");
+            if (but && but->rnaprop) {
+              bool animateable = RNA_property_animateable(&but->rnapoin, but->rnaprop);
+              PropertyType prop_type = RNA_property_type(but->rnaprop);
+              printf("[DEBUG DROP MODAL]   Button '%s': animateable=%d type=%d owner_id=%s\n",
+                     RNA_property_identifier(but->rnaprop),
+                     animateable,
+                     int(prop_type),
+                     but->rnapoin.owner_id ? but->rnapoin.owner_id->name : "NULL");
+              if (animateable &&
+                  (prop_type == PROP_FLOAT || prop_type == PROP_INT || prop_type == PROP_BOOLEAN))
+              {
+                printf("[DEBUG DROP MODAL]   Properties Editor button found: '%s'\n",
+                       RNA_property_identifier(but->rnaprop));
+
+                wmOperatorType *field_ot = WM_operatortype_find("OBJECT_OT_prop_drop_to_field",
+                                                                false);
+                if (field_ot) {
+                  PointerRNA field_props = WM_operator_properties_create_ptr(field_ot);
+
+                  char drag_str_buf[512];
+                  RNA_string_get(op->ptr, "drag_string", drag_str_buf);
+                  RNA_string_set(&field_props, "drag_string", drag_str_buf);
+
+                  RNA_string_set(&field_props,
+                                 "target_property",
+                                 RNA_property_identifier(but->rnaprop));
+
+                  int array_idx = -1;
+                  if (RNA_property_array_check(but->rnaprop)) {
+                    array_idx = but->rnaindex;
+                  }
+                  RNA_int_set(&field_props, "target_array_index", array_idx);
+
+                  ID *target_id = but->rnapoin.owner_id;
+                  if (target_id) {
+                    RNA_string_set(&field_props, "target_id_name", target_id->name + 2);
+                    char id_type[3] = {target_id->name[0], target_id->name[1], '\0'};
+                    RNA_string_set(&field_props, "target_id_type", id_type);
+                  }
+
+                  const wmOperatorStatus field_result = WM_operator_name_call_ptr(
+                      C, field_ot, wm::OpCallContext::ExecDefault, &field_props, nullptr);
+                  printf("[DEBUG DROP MODAL]   OBJECT_OT_prop_drop_to_field result: %d\n",
+                         int(field_result));
+                  WM_operator_properties_free(&field_props);
+
+                  if (!(event->modifier & KM_SHIFT)) {
+                    node_property_send_exit(C, op, false);
+                    WM_cursor_modal_restore(CTX_wm_window(C));
+                    ED_workspace_status_text(C, nullptr);
+                    return OPERATOR_FINISHED;
+                  }
+                  return OPERATOR_RUNNING_MODAL;
+                }
+              }
+            }
+          }
+        }
+      }
     }
 
-    bNode &node = sock->owner_node();
-    char socket_node_name[MAX_NAME];
-    char socket_identifier[MAX_NAME];
-    BLI_strncpy(socket_node_name, node.name, sizeof(socket_node_name));
-    BLI_strncpy(socket_identifier, sock->identifier, sizeof(socket_identifier));
-
-    RNA_string_set(op->ptr, "socket_node_name", socket_node_name);
-    RNA_string_set(op->ptr, "socket_identifier", socket_identifier);
-
-    /* Execute the driver creation. */
-    RNA_boolean_set(op->ptr, "toggle", (event->modifier & KM_SHIFT) != 0);
-    const wmOperatorStatus exec_status = op->type->exec(C, op);
-    (void)exec_status;
-    
-    /* If Shift is NOT held, finish after the first assignment. */
-    if (!(event->modifier & KM_SHIFT)) {
-      node_property_send_exit(C, op, false);
-      WM_cursor_modal_restore(CTX_wm_window(C));
-      ED_workspace_status_text(C, nullptr);
-      return OPERATOR_FINISHED;
-    }
-
-    /* Keep running to allow more assignments. */
+    printf("[DEBUG DROP MODAL]   No socket found under click.\n");
     return OPERATOR_RUNNING_MODAL;
   }
 
