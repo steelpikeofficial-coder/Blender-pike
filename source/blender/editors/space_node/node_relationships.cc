@@ -4216,7 +4216,13 @@ static wmOperatorStatus node_prop_drop_to_socket_invoke(bContext *C, wmOperator 
   op->customdata = drag;
   WM_event_add_modal_handler(C, op);
   WM_cursor_modal_set(CTX_wm_window(C), WM_CURSOR_EYEDROPPER);
-  ED_workspace_status_text(C, RPT_("Click node sockets to create drivers. Hold Shift for multiple. Enter/Esc to finish."));
+  {
+    WorkspaceStatus status(C);
+    status.item(IFACE_("Assign Driver"), ICON_MOUSE_LMB);
+    status.item(IFACE_("Multiple Select"), ICON_EVENT_SHIFT, ICON_MOUSE_LMB);
+    status.item(IFACE_("Finish"), ICON_EVENT_RETURN);
+    status.item(IFACE_("Cancel"), ICON_EVENT_ESC);
+  }
   return OPERATOR_RUNNING_MODAL;
 }
 
@@ -4229,10 +4235,61 @@ static wmOperatorStatus node_prop_drop_to_socket_modal(bContext *C, wmOperator *
 
   if (event->type == MOUSEMOVE) {
     bNodeSocket *sock = nullptr;
-    if (node_property_send_find_socket(*C, *event, *drag, &sock)) {
-      if (sock) {
-        // printf("[DEBUG DROP MODAL] Hovering socket: %s\n", sock->name);
+    bool found_socket = node_property_send_find_socket(*C, *event, *drag, &sock);
+
+    /* Helper lambda to set the normal "assign driver" status. */
+    auto set_normal_status = [&]() {
+      WM_cursor_modal_set(CTX_wm_window(C), WM_CURSOR_EYEDROPPER);
+      WorkspaceStatus status(C);
+      status.item(IFACE_("Assign Driver"), ICON_MOUSE_LMB);
+      status.item(IFACE_("Multiple"), ICON_EVENT_SHIFT, ICON_MOUSE_LMB);
+      status.item(IFACE_("Finish"), ICON_EVENT_RETURN);
+      status.item(IFACE_("Cancel"), ICON_EVENT_ESC);
+    };
+
+    /* Determine what's under the cursor and update cursor/status accordingly. */
+    wmWindow *win = CTX_wm_window(C);
+    bScreen *screen = WM_window_get_active_screen(win);
+    ScrArea *hover_area = BKE_screen_find_area_xy(screen, SPACE_TYPE_ANY, event->xy);
+
+    if (found_socket && sock) {
+      set_normal_status();
+    }
+    else if (hover_area && hover_area->spacetype != SPACE_NODE) {
+      /* Outside Node Editor — check for animatable button. */
+      ARegion *hover_region = nullptr;
+      for (ARegion *ar = static_cast<ARegion *>(hover_area->regionbase.first); ar; ar = ar->next) {
+        if (BLI_rcti_isect_pt_v(&ar->winrct, event->xy)) {
+          hover_region = ar;
+          break;
+        }
       }
+      if (hover_region) {
+        ui::Button *hover_but = ui::but_find_mouse_over(hover_region, event);
+        if (hover_but && hover_but->rnaprop) {
+          bool anim = RNA_property_animateable(&hover_but->rnapoin, hover_but->rnaprop);
+          PropertyType ptype = RNA_property_type(hover_but->rnaprop);
+          bool valid_type = (ptype == PROP_FLOAT || ptype == PROP_INT || ptype == PROP_BOOLEAN);
+          if (anim && valid_type) {
+            set_normal_status();
+          }
+          else {
+            /* Field doesn't support drivers — stop cursor + warning in status. */
+            WM_cursor_modal_set(win, WM_CURSOR_STOP);
+            WorkspaceStatus status(C);
+            status.item(IFACE_("This field does not support drivers"), ICON_NONE);
+          }
+        }
+        else {
+          set_normal_status();
+        }
+      }
+    }
+    else {
+      set_normal_status();
+    }
+
+    if (found_socket) {
       ED_region_tag_redraw(CTX_wm_region(C));
     }
     return OPERATOR_RUNNING_MODAL;
@@ -4274,46 +4331,27 @@ static wmOperatorStatus node_prop_drop_to_socket_modal(bContext *C, wmOperator *
       return OPERATOR_RUNNING_MODAL;
     }
 
-    /* Second try: find an animatable button in Properties Editor. */
+    /* Second try: find an animatable button in any editor under the cursor
+     * (Properties Editor, 3D Viewport N-Panel, Timeline, etc.)
+     * Skip Node Editor — it's handled by the socket search above. */
     {
       wmWindow *win = CTX_wm_window(C);
-      if (!win) {
-        printf("[DEBUG DROP MODAL]   No window in context.\n");
-      }
-      else {
+      if (win) {
         bScreen *screen = WM_window_get_active_screen(win);
-        printf("[DEBUG DROP MODAL]   Searching area at xy={%d,%d}\n",
-               event->xy[0], event->xy[1]);
-
-        /* Use SPACE_TYPE_ANY to find whatever area is under the cursor. */
         ScrArea *area = BKE_screen_find_area_xy(screen, SPACE_TYPE_ANY, event->xy);
-        printf("[DEBUG DROP MODAL]   Area at xy: %s (type=%d, SPACE_PROPERTIES=%d)\n",
-               area ? "FOUND" : "NULL",
-               area ? area->spacetype : -1,
-               SPACE_PROPERTIES);
 
-        if (area && area->spacetype == SPACE_PROPERTIES) {
-          /* Try RGN_TYPE_WINDOW first, then any region. */
-          ARegion *region = BKE_area_find_region_xy(area, RGN_TYPE_WINDOW, event->xy);
-          if (!region) {
-            /* Fallback: search all regions by rect. */
-            for (ARegion *ar = static_cast<ARegion *>(area->regionbase.first); ar;
-                 ar = ar->next)
-            {
-              if (BLI_rcti_isect_pt_v(&ar->winrct, event->xy)) {
-                region = ar;
-                break;
-              }
+        if (area && area->spacetype != SPACE_NODE) {
+          /* Search all regions under cursor. */
+          ARegion *region = nullptr;
+          for (ARegion *ar = static_cast<ARegion *>(area->regionbase.first); ar; ar = ar->next) {
+            if (BLI_rcti_isect_pt_v(&ar->winrct, event->xy)) {
+              region = ar;
+              break;
             }
           }
-          printf("[DEBUG DROP MODAL]   Region: %s (type=%d)\n",
-                 region ? "FOUND" : "NULL",
-                 region ? region->regiontype : -1);
+
           if (region) {
             ui::Button *but = ui::but_find_mouse_over(region, event);
-            printf("[DEBUG DROP MODAL]   Button: %s rnaprop=%s\n",
-                   but ? "FOUND" : "NULL",
-                   (but && but->rnaprop) ? RNA_property_identifier(but->rnaprop) : "none");
             if (but && but->rnaprop) {
               bool animateable = RNA_property_animateable(&but->rnapoin, but->rnaprop);
               PropertyType prop_type = RNA_property_type(but->rnaprop);
@@ -4322,11 +4360,25 @@ static wmOperatorStatus node_prop_drop_to_socket_modal(bContext *C, wmOperator *
                      animateable,
                      int(prop_type),
                      but->rnapoin.owner_id ? but->rnapoin.owner_id->name : "NULL");
+
               if (animateable &&
                   (prop_type == PROP_FLOAT || prop_type == PROP_INT || prop_type == PROP_BOOLEAN))
               {
-                printf("[DEBUG DROP MODAL]   Properties Editor button found: '%s'\n",
-                       RNA_property_identifier(but->rnaprop));
+                /* Build full RNA path from owner_id to the property.
+                 * This handles nested structs like key_blocks["Basis"].value,
+                 * modifier properties, constraint properties, etc. */
+                std::optional<std::string> full_path = RNA_path_from_ID_to_property(
+                    &but->rnapoin, but->rnaprop);
+                if (!full_path) {
+                  printf("[DEBUG DROP MODAL]   Could not build RNA path for '%s'\n",
+                         RNA_property_identifier(but->rnaprop));
+                  return OPERATOR_RUNNING_MODAL;
+                }
+
+                printf("[DEBUG DROP MODAL]   Animatable button found: '%s' full_path='%s' space=%d\n",
+                       RNA_property_identifier(but->rnaprop),
+                       full_path->c_str(),
+                       area->spacetype);
 
                 wmOperatorType *field_ot = WM_operatortype_find("OBJECT_OT_prop_drop_to_field",
                                                                 false);
@@ -4337,9 +4389,8 @@ static wmOperatorStatus node_prop_drop_to_socket_modal(bContext *C, wmOperator *
                   RNA_string_get(op->ptr, "drag_string", drag_str_buf);
                   RNA_string_set(&field_props, "drag_string", drag_str_buf);
 
-                  RNA_string_set(&field_props,
-                                 "target_property",
-                                 RNA_property_identifier(but->rnaprop));
+                  /* Use full RNA path, not just property identifier. */
+                  RNA_string_set(&field_props, "target_property", full_path->c_str());
 
                   int array_idx = -1;
                   if (RNA_property_array_check(but->rnaprop)) {
@@ -4368,6 +4419,79 @@ static wmOperatorStatus node_prop_drop_to_socket_modal(bContext *C, wmOperator *
                   }
                   return OPERATOR_RUNNING_MODAL;
                 }
+              }
+              else {
+                /* Field found but doesn't support drivers — show warning report. */
+                BKE_report(CTX_wm_reports(C),
+                           RPT_WARNING,
+                           "This field does not support drivers");
+                WM_event_add_notifier(C, NC_SPACE | ND_SPACE_INFO_REPORT, nullptr);
+                return OPERATOR_RUNNING_MODAL;
+              }
+            }
+          }
+        }
+        else if (area && area->spacetype == SPACE_NODE) {
+          /* Node Editor: also check for animatable buttons on nodes
+           * (e.g. node value fields without sockets). */
+          ARegion *region = BKE_area_find_region_xy(area, RGN_TYPE_WINDOW, event->xy);
+          if (region) {
+            ui::Button *but = ui::but_find_mouse_over(region, event);
+            if (but && but->rnaprop) {
+              bool animateable = RNA_property_animateable(&but->rnapoin, but->rnaprop);
+              PropertyType prop_type = RNA_property_type(but->rnaprop);
+              printf("[DEBUG DROP MODAL]   Node button '%s': animateable=%d type=%d owner_id=%s\n",
+                     RNA_property_identifier(but->rnaprop),
+                     animateable,
+                     int(prop_type),
+                     but->rnapoin.owner_id ? but->rnapoin.owner_id->name : "NULL");
+              if (animateable &&
+                  (prop_type == PROP_FLOAT || prop_type == PROP_INT || prop_type == PROP_BOOLEAN))
+              {
+                std::optional<std::string> full_path = RNA_path_from_ID_to_property(
+                    &but->rnapoin, but->rnaprop);
+                printf("[DEBUG DROP MODAL]   Node button full_path='%s'\n",
+                       full_path ? full_path->c_str() : "NULL");
+                if (full_path) {
+                  wmOperatorType *field_ot = WM_operatortype_find(
+                      "OBJECT_OT_prop_drop_to_field", false);
+                  if (field_ot) {
+                    PointerRNA field_props = WM_operator_properties_create_ptr(field_ot);
+                    char drag_str_buf[512];
+                    RNA_string_get(op->ptr, "drag_string", drag_str_buf);
+                    RNA_string_set(&field_props, "drag_string", drag_str_buf);
+                    RNA_string_set(&field_props, "target_property", full_path->c_str());
+                    int array_idx = -1;
+                    if (RNA_property_array_check(but->rnaprop)) {
+                      array_idx = but->rnaindex;
+                    }
+                    RNA_int_set(&field_props, "target_array_index", array_idx);
+                    ID *target_id = but->rnapoin.owner_id;
+                    if (target_id) {
+                      RNA_string_set(&field_props, "target_id_name", target_id->name + 2);
+                      char id_type[3] = {target_id->name[0], target_id->name[1], '\0'};
+                      RNA_string_set(&field_props, "target_id_type", id_type);
+                    }
+                    const wmOperatorStatus res = WM_operator_name_call_ptr(
+                        C, field_ot, wm::OpCallContext::ExecDefault, &field_props, nullptr);
+                    printf("[DEBUG DROP MODAL]   Node button drop result: %d\n", int(res));
+                    WM_operator_properties_free(&field_props);
+                    if (!(event->modifier & KM_SHIFT)) {
+                      node_property_send_exit(C, op, false);
+                      WM_cursor_modal_restore(CTX_wm_window(C));
+                      ED_workspace_status_text(C, nullptr);
+                      return OPERATOR_FINISHED;
+                    }
+                    return OPERATOR_RUNNING_MODAL;
+                  }
+                }
+              }
+              else {
+                BKE_report(CTX_wm_reports(C),
+                           RPT_WARNING,
+                           "This field does not support drivers");
+                WM_event_add_notifier(C, NC_SPACE | ND_SPACE_INFO_REPORT, nullptr);
+                return OPERATOR_RUNNING_MODAL;
               }
             }
           }

@@ -201,9 +201,8 @@ static wmOperatorStatus object_prop_drop_to_field_exec(bContext *C, wmOperator *
     return OPERATOR_CANCELLED;
   }
 
-  /* Step 4: Resolve target ID. */
-  short target_idcode = GS(target_id_type);
-  ID *target_id = BKE_libblock_find_name(bmain, target_idcode, target_id_name);
+  /* Step 4: Resolve target ID (supports embedded NodeTrees). */
+  ID *target_id = prop_drag_resolve_id(bmain, std::string(target_id_type), std::string(target_id_name));
   if (!target_id) {
     BKE_reportf(op->reports, RPT_ERROR, "Cannot find target ID '%s'", target_id_name);
     return OPERATOR_CANCELLED;
