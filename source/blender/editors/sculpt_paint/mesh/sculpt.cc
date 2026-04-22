@@ -2418,6 +2418,53 @@ void sculpt_apply_texture(const SculptSession &ss,
       x += mtex->ofs[0];
       y += mtex->ofs[1];
 
+      /* Preserve image aspect ratio for AREA mode.
+       * Only applied when BRUSH_PRESERVE_ASPECT flag is set. */
+      if ((brush.flag2 & BRUSH_PRESERVE_ASPECT) && mtex->tex && mtex->tex->type == TEX_IMAGE &&
+          mtex->tex->ima)
+      {
+        Image *ima = mtex->tex->ima;
+        ImBuf *ibuf = BKE_image_pool_acquire_ibuf(ima, &mtex->tex->iuser, ss.tex_pool);
+        if (ibuf && ibuf->x > 0 && ibuf->y > 0) {
+          const float aspect = float(ibuf->y) / float(ibuf->x);
+          /* DEBUG: Print diagnostic info for AREA mode (every 100th call) */
+          static int debug_counter = 0;
+          if (debug_counter++ % 100 == 0) {
+            printf("DEBUG [AREA_MODE]: flag2=%d, PRESERVE_ASPECT=%d, img_size=%dx%d, "
+                   "aspect=%.3f, u=%.4f, v=%.4f",
+                   brush.flag2,
+                   (brush.flag2 & BRUSH_PRESERVE_ASPECT) ? 1 : 0,
+                   ibuf->x,
+                   ibuf->y,
+                   aspect,
+                   x,
+                   y);
+          }
+          /* To preserve image aspect inside a circular brush:
+           * - Landscape (w > h, aspect < 1): stretch V coordinate
+           * - Portrait (h > w, aspect > 1): stretch U coordinate
+           */
+          if (aspect < 1.0f) {
+            y /= aspect;
+            if (debug_counter % 100 == 0) {
+              printf(" -> landscape: v /= %.3f => %.4f\n", aspect, y);
+            }
+          }
+          else if (aspect > 1.0f) {
+            x *= aspect;
+            if (debug_counter % 100 == 0) {
+              printf(" -> portrait: u *= %.3f => %.4f\n", aspect, x);
+            }
+          }
+          else {
+            if (debug_counter % 100 == 0) {
+              printf(" -> square 1:1, no correction\n");
+            }
+          }
+        }
+        BKE_image_pool_release_ibuf(ima, ibuf, ss.tex_pool);
+      }
+
       paint_get_tex_pixel(mtex, x, y, ss.tex_pool, thread_id, r_value, r_rgba);
 
       add_v3_fl(r_rgba, brush.texture_sample_bias);  // v3 -> Ignore alpha

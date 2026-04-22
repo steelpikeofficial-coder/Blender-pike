@@ -31,6 +31,7 @@
 #include "BKE_colorband.hh"
 #include "BKE_colortools.hh"
 #include "BKE_grease_pencil.hh"
+#include "BKE_image.hh"
 #include "BKE_idprop.hh"
 #include "BKE_idtype.hh"
 #include "BKE_lib_id.hh"
@@ -1021,6 +1022,71 @@ float BKE_brush_sample_tex_3d(const Paint *paint,
     x *= invradius;
     y *= invradius;
 
+    /* Preserve image aspect ratio for non-stencil modes.
+     * This prevents rectangular alpha textures from being squashed to 1:1.
+     * Only applied when BRUSH_PRESERVE_ASPECT flag is set. */
+    if ((br->flag2 & BRUSH_PRESERVE_ASPECT) && mtex->tex && mtex->tex->type == TEX_IMAGE &&
+        mtex->tex->ima)
+    {
+      Image *ima = mtex->tex->ima;
+      ImBuf *ibuf = BKE_image_pool_acquire_ibuf(ima, &mtex->tex->iuser, pool);
+      if (ibuf && ibuf->x > 0 && ibuf->y > 0) {
+        const float aspect = float(ibuf->y) / float(ibuf->x);
+        /* DEBUG: Print diagnostic info (every 100th call to reduce spam) */
+        static int debug_counter_tex3d = 0;
+        if (debug_counter_tex3d++ % 100 == 0) {
+          printf("DEBUG [BKE_brush_sample_tex_3d]: flag2=%d, PRESERVE_ASPECT=%d, "
+                 "img_size=%dx%d, aspect=%.3f, x_before=%.4f, y_before=%.4f",
+                 br->flag2,
+                 (br->flag2 & BRUSH_PRESERVE_ASPECT) ? 1 : 0,
+                 ibuf->x,
+                 ibuf->y,
+                 aspect,
+                 x,
+                 y);
+        }
+        /* To preserve image aspect inside a circular brush:
+         * - Landscape (w > h, aspect < 1): stretch Y so the image fits horizontally
+         *   and is cropped vertically: y *= (w / h) = y / aspect.
+         * - Portrait (h > w, aspect > 1): stretch X so the image fits vertically
+         *   and is cropped horizontally: x *= (h / w) = x * aspect.
+         */
+        if (aspect < 1.0f) {
+          y /= aspect;
+          if (debug_counter_tex3d % 100 == 0) {
+            printf(" -> landscape: y /= %.3f => %.4f\n", aspect, y);
+          }
+        }
+        else if (aspect > 1.0f) {
+          x *= aspect;
+          if (debug_counter_tex3d % 100 == 0) {
+            printf(" -> portrait: x *= %.3f => %.4f\n", aspect, x);
+          }
+        }
+        else {
+          if (debug_counter_tex3d % 100 == 0) {
+            printf(" -> square 1:1, no correction\n");
+          }
+        }
+      }
+      else {
+        printf("DEBUG: No valid ibuf (ibuf=%p, x=%d, y=%d)\n",
+               (void*)ibuf, ibuf ? ibuf->x : -1, ibuf ? ibuf->y : -1);
+      }
+      BKE_image_pool_release_ibuf(ima, ibuf, pool);
+    }
+    else {
+      static int debug_counter_disabled = 0;
+      if (debug_counter_disabled++ % 500 == 0) {
+        printf("DEBUG: Preserve aspect condition NOT met: flag2=%d, has_flag=%d, tex=%p, type=%d, ima=%p\n",
+               br->flag2,
+               (br->flag2 & BRUSH_PRESERVE_ASPECT) ? 1 : 0,
+               (void*)mtex->tex,
+               mtex->tex ? mtex->tex->type : -1,
+               mtex->tex && mtex->tex->ima ? (void*)mtex->tex->ima : nullptr);
+      }
+    }
+
     /* it is probably worth optimizing for those cases where
      * the texture is not rotated by skipping the calls to
      * atan2, sqrtf, sin, and cos. */
@@ -1132,6 +1198,71 @@ float BKE_brush_sample_masktex(
 
     x *= invradius;
     y *= invradius;
+
+    /* Preserve image aspect ratio for non-stencil modes.
+     * This prevents rectangular alpha textures from being squashed to 1:1.
+     * Only applied when BRUSH_PRESERVE_ASPECT flag is set. */
+    if ((br->flag2 & BRUSH_PRESERVE_ASPECT) && mtex->tex && mtex->tex->type == TEX_IMAGE &&
+        mtex->tex->ima)
+    {
+      Image *ima = mtex->tex->ima;
+      ImBuf *ibuf = BKE_image_pool_acquire_ibuf(ima, &mtex->tex->iuser, pool);
+      if (ibuf && ibuf->x > 0 && ibuf->y > 0) {
+        const float aspect = float(ibuf->y) / float(ibuf->x);
+        /* DEBUG: Print diagnostic info (every 100th call to reduce spam) */
+        static int debug_counter_mask = 0;
+        if (debug_counter_mask++ % 100 == 0) {
+          printf("DEBUG [BKE_brush_sample_masktex]: flag2=%d, PRESERVE_ASPECT=%d, "
+                 "img_size=%dx%d, aspect=%.3f, x_before=%.4f, y_before=%.4f",
+                 br->flag2,
+                 (br->flag2 & BRUSH_PRESERVE_ASPECT) ? 1 : 0,
+                 ibuf->x,
+                 ibuf->y,
+                 aspect,
+                 x,
+                 y);
+        }
+        /* To preserve image aspect inside a circular brush:
+         * - Landscape (w > h, aspect < 1): stretch Y so the image fits horizontally
+         *   and is cropped vertically: y *= (w / h) = y / aspect.
+         * - Portrait (h > w, aspect > 1): stretch X so the image fits vertically
+         *   and is cropped horizontally: x *= (h / w) = x * aspect.
+         */
+        if (aspect < 1.0f) {
+          y /= aspect;
+          if (debug_counter_mask % 100 == 0) {
+            printf(" -> landscape: y /= %.3f => %.4f\n", aspect, y);
+          }
+        }
+        else if (aspect > 1.0f) {
+          x *= aspect;
+          if (debug_counter_mask % 100 == 0) {
+            printf(" -> portrait: x *= %.3f => %.4f\n", aspect, x);
+          }
+        }
+        else {
+          if (debug_counter_mask % 100 == 0) {
+            printf(" -> square 1:1, no correction\n");
+          }
+        }
+      }
+      else {
+        printf("DEBUG: No valid ibuf (ibuf=%p, x=%d, y=%d)\n",
+               (void*)ibuf, ibuf ? ibuf->x : -1, ibuf ? ibuf->y : -1);
+      }
+      BKE_image_pool_release_ibuf(ima, ibuf, pool);
+    }
+    else {
+      static int debug_counter_mask_disabled = 0;
+      if (debug_counter_mask_disabled++ % 500 == 0) {
+        printf("DEBUG: Preserve aspect condition NOT met: flag2=%d, has_flag=%d, tex=%p, type=%d, ima=%p\n",
+               br->flag2,
+               (br->flag2 & BRUSH_PRESERVE_ASPECT) ? 1 : 0,
+               (void*)mtex->tex,
+               mtex->tex ? mtex->tex->type : -1,
+               mtex->tex && mtex->tex->ima ? (void*)mtex->tex->ima : nullptr);
+      }
+    }
 
     /* it is probably worth optimizing for those cases where
      * the texture is not rotated by skipping the calls to

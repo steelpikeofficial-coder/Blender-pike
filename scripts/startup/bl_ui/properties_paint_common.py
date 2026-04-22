@@ -1579,6 +1579,9 @@ def brush_texture_settings(layout, brush, sculpt):
         # texture_sample_bias
         layout.prop(brush, "texture_sample_bias", slider=True, text="Sample Bias")
 
+        # preserve aspect ratio
+        layout.prop(brush, "use_preserve_aspect", text="Preserve Aspect")
+
         if brush.sculpt_brush_type == 'DRAW':
             col = layout.column()
             col.active = tex_slot.map_mode == 'AREA_PLANE'
@@ -1616,6 +1619,9 @@ def brush_mask_texture_settings(layout, brush):
     # scale and offset
     col.prop(mask_tex_slot, "offset")
     col.prop(mask_tex_slot, "scale")
+
+    # preserve aspect ratio
+    col.prop(brush, "use_preserve_aspect", text="Preserve Aspect")
 
 
 def brush_basic_texpaint_settings(layout, context, brush, *, compact=False):

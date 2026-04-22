@@ -392,6 +392,8 @@ enum eBrushFlags2 {
   BRUSH_USE_COLOR_AS_DISPLACEMENT = (1 << 9),
   BRUSH_JITTER_COLOR = (1 << 10),
   BRUSH_PROJECT_USE_BIDIRECTIONAL = (1 << 11),
+  /** Preserve aspect ratio for image textures in non-stencil modes. */
+  BRUSH_PRESERVE_ASPECT = (1 << 12),
 };
 
 enum BrushMaskPressureFlags {
