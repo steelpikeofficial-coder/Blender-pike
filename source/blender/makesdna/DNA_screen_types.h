@@ -870,7 +870,8 @@ struct AssetShelfSettings {
 
   short preview_size = 0;
   short display_flag = 0; /* #AssetShelfSettings_DisplayFlag */
-  char _pad1[4] = {};
+  short popup_width_units = 60;
+  char _pad1[2] = {};
 
 #if defined(__cplusplus) && !defined(DNA_NO_EXTERNAL_CONSTRUCTORS)
   /* Zero initializes. */
@@ -898,7 +899,8 @@ struct AssetShelf {
   /** Only for the permanent asset shelf regions, not asset shelves in temporary popups. */
   short preferred_row_count = 0;
   short instance_flag = 0;
-  char _pad[4] = {};
+  short is_popup = 0;
+  char _pad[2] = {};
 };
 
 /**

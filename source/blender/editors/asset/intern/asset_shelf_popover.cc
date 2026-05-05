@@ -17,6 +17,7 @@
 
 #include "BLT_translation.hh"
 
+#include "UI_interface.hh"
 #include "UI_interface_c.hh"
 #include "UI_interface_layout.hh"
 #include "UI_tree_view.hh"
@@ -24,6 +25,7 @@
 #include "ED_asset_filter.hh"
 #include "ED_asset_list.hh"
 #include "ED_asset_shelf.hh"
+#include "ED_screen.hh"
 
 #include "RNA_access.hh"
 #include "RNA_prototypes.hh"
@@ -61,6 +63,25 @@ void type_popup_unlink(const AssetShelfType &shelf_type)
 
 static AssetShelf *lookup_shelf_for_popup(const bContext &C, const AssetShelfType &shelf_type)
 {
+  ScrArea *area = CTX_wm_area(&C);
+  if (area) {
+    ARegion *shelf_region = BKE_area_find_region_type(area, RGN_TYPE_ASSET_SHELF);
+    if (shelf_region) {
+      RegionAssetShelf *shelf_regiondata = RegionAssetShelf::get_from_asset_shelf_region(
+          *shelf_region);
+      if (shelf_regiondata) {
+        for (AssetShelf &shelf : shelf_regiondata->shelves) {
+          if (shelf.is_popup && STREQ(shelf.idname, shelf_type.idname)) {
+            if (type_poll_for_popup(C, ensure_shelf_has_type(shelf))) {
+              return &shelf;
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+
   Vector<AssetShelf *> &popup_shelves = StaticPopupShelves::shelves();
 
   for (AssetShelf *shelf : popup_shelves) {
@@ -77,17 +98,31 @@ static AssetShelf *lookup_shelf_for_popup(const bContext &C, const AssetShelfTyp
 
 static AssetShelf *get_shelf_for_popup(const bContext &C, AssetShelfType &shelf_type)
 {
-  Vector<AssetShelf *> &popup_shelves = StaticPopupShelves::shelves();
-
   if (AssetShelf *shelf = lookup_shelf_for_popup(C, shelf_type)) {
     return shelf;
   }
 
   if (type_poll_for_popup(C, &shelf_type)) {
     AssetShelf *new_shelf = create_shelf_from_type(shelf_type);
+    new_shelf->is_popup = 1;
     new_shelf->settings.display_flag |= ASSETSHELF_SHOW_NAMES;
     /* Increased size of previews, to leave more space for the name. */
     new_shelf->settings.preview_size = ASSET_SHELF_PREVIEW_SIZE_DEFAULT;
+
+    ScrArea *area = CTX_wm_area(&C);
+    if (area) {
+      ARegion *shelf_region = BKE_area_find_region_type(area, RGN_TYPE_ASSET_SHELF);
+      if (shelf_region) {
+        RegionAssetShelf *shelf_regiondata = RegionAssetShelf::ensure_from_asset_shelf_region(
+            *shelf_region);
+        if (shelf_regiondata) {
+          BLI_addtail(&shelf_regiondata->shelves, new_shelf);
+          return new_shelf;
+        }
+      }
+    }
+
+    Vector<AssetShelf *> &popup_shelves = StaticPopupShelves::shelves();
     popup_shelves.append(new_shelf);
     return new_shelf;
   }
@@ -209,38 +244,52 @@ static AssetShelfType *lookup_type_from_idname_in_context(const bContext *C)
 }
 
 constexpr int LEFT_COL_WIDTH_UNITS = 10;
-constexpr int RIGHT_COL_WIDTH_UNITS_DEFAULT = 50;
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 
 /**
  * Ensure the popover width fits into the window: Clamp width by the window width, minus some
  * padding.
  */
-static int layout_width_units_clamped(const wmWindow *win)
+static int layout_width_units_clamped(const wmWindow *win, int right_col_width)
 {
+  /* Ensure a reasonable minimum width for the right column. */
+  const int effective_right_width = std::max(right_col_width, 20);
   const int max_units_x = (WM_window_native_pixel_x(win) / UI_UNIT_X) - 2;
-  return std::min(LEFT_COL_WIDTH_UNITS + RIGHT_COL_WIDTH_UNITS_DEFAULT, max_units_x);
+  return std::min(LEFT_COL_WIDTH_UNITS + effective_right_width, max_units_x);
 }
 
 static void popover_panel_draw(const bContext *C, Panel *panel)
 {
   const wmWindow *win = CTX_wm_window(C);
-  const int layout_width_units = layout_width_units_clamped(win);
   AssetShelfType *shelf_type = lookup_type_from_idname_in_context(C);
   BLI_assert_msg(shelf_type != nullptr, "couldn't find asset shelf type from context");
 
-  ui::Layout &layout = *panel->layout;
-  layout.ui_units_x_set(layout_width_units);
-
   AssetShelf *shelf = get_shelf_for_popup(*C, *shelf_type);
   if (!shelf) {
-    BLI_assert_unreachable();
     return;
   }
+
+  const int layout_width_units = layout_width_units_clamped(win,
+                                                            shelf->settings.popup_width_units);
+
+  /* Ensure the assertion doesn't fail if the window is extremely small. */
+  if (layout_width_units <= LEFT_COL_WIDTH_UNITS) {
+    return;
+  }
+  ui::Layout &layout = *panel->layout;
+  layout.ui_units_x_set(layout_width_units);
 
   bScreen *screen = CTX_wm_screen(C);
   PointerRNA library_ref_ptr = RNA_pointer_create_discrete(
       &screen->id, RNA_AssetLibraryReference, &shelf->settings.asset_library_reference);
   layout.context_ptr_set("asset_library_reference", &library_ref_ptr);
+
+  /* Make the shelf accessible to nested popovers (e.g. display settings panel). */
+  PointerRNA shelf_ptr = RNA_pointer_create_discrete(&screen->id, RNA_AssetShelf, shelf);
+  layout.context_ptr_set("asset_shelf", &shelf_ptr);
 
   ui::Layout &row = layout.row(false);
   ui::Layout &catalogs_col = row.column(false);
@@ -252,16 +301,21 @@ static void popover_panel_draw(const bContext *C, Panel *panel)
   ui::Layout &right_col = row.column(false);
   ui::Layout &sub = right_col.row(false);
   /* Same as file/asset browser header. */
-  PointerRNA shelf_ptr = RNA_pointer_create_discrete(&screen->id, RNA_AssetShelf, shelf);
   sub.prop(&shelf_ptr,
            "search_filter",
            /* Force the button to be active in a semi-modal state. */
            ui::ITEM_R_TEXT_BUT_FORCE_SEMI_MODAL_ACTIVE,
            "",
            ICON_VIEWZOOM);
+  /* Display settings button — opens a popover for preview size / show names / popup width. */
+  {
+    ui::Block *block = sub.block();
+    ui::block_emboss_set(block, ui::EmbossType::None);
+    sub.popover(C, "ASSETSHELF_PT_popover_display", "", ICON_PREFERENCES);
+    ui::block_emboss_set(block, ui::EmbossType::Emboss);
+  }
 
   ui::Layout &asset_view_col = right_col.column(false);
-  BLI_assert((layout_width_units - LEFT_COL_WIDTH_UNITS) > 0);
   asset_view_col.ui_units_x_set(layout_width_units - LEFT_COL_WIDTH_UNITS);
   asset_view_col.fixed_size_set(true);
 
@@ -278,6 +332,56 @@ static bool popover_panel_poll(const bContext *C, PanelType * /*panel_type*/)
   return type_poll_for_popup(*C, shelf_type);
 }
 
+/* ---------------------------------------------------------------------- */
+/** \name Display settings panel for the popover
+ * \{ */
+
+static void popover_display_panel_draw(const bContext *C, Panel *panel)
+{
+  ui::Layout &layout = *panel->layout;
+  layout.use_property_split_set(true);
+  layout.use_property_decorate_set(false);
+
+  /* Retrieve shelf from the popover context (set by popover_panel_draw). */
+  PointerRNA shelf_ptr = CTX_data_pointer_get_type(C, "asset_shelf", RNA_AssetShelf);
+  if (!shelf_ptr.data) {
+    return;
+  }
+
+  ui::Layout &col = layout.column(false);
+  col.prop(&shelf_ptr, "preview_size", UI_ITEM_NONE, IFACE_("Preview Size"), ICON_NONE);
+  col.prop(&shelf_ptr, "show_names", UI_ITEM_NONE, IFACE_("Show Names"), ICON_NONE);
+  col.prop(&shelf_ptr, "popup_width_units", UI_ITEM_NONE, IFACE_("Popup Width"), ICON_NONE);
+}
+
+static bool popover_display_panel_poll(const bContext *C, PanelType * /*panel_type*/)
+{
+  PointerRNA shelf_ptr = CTX_data_pointer_get_type(C, "asset_shelf", RNA_AssetShelf);
+  return shelf_ptr.data != nullptr;
+}
+
+static void asset_shelf_popover_listen(const wmRegionListenerParams *params)
+{
+  const wmNotifier *wmn = params->notifier;
+  ARegion *region = params->region;
+
+  switch (wmn->category) {
+    case NC_ASSET:
+      if (ELEM(wmn->data, ND_ASSET_LIST_READING, ND_ASSET_LIST_PREVIEW)) {
+        ED_region_tag_refresh_ui(region);
+      }
+      break;
+    case NC_SPACE:
+      if (wmn->data == ND_REGIONS_ASSET_SHELF) {
+        /* Redraw to apply changes to preview size or show names instantly. */
+        ED_region_tag_refresh_ui(region);
+      }
+      break;
+  }
+}
+
+/** \} */
+
 void popover_panel_register(ARegionType *region_type)
 {
   /* Uses global paneltype registry to allow usage as popover. So only register this once (may be
@@ -286,20 +390,37 @@ void popover_panel_register(ARegionType *region_type)
     return;
   }
 
-  PanelType *pt = MEM_new_zeroed<PanelType>(__func__);
-  STRNCPY_UTF8(pt->idname, "ASSETSHELF_PT_popover_panel");
-  STRNCPY_UTF8(pt->label, N_("Asset Shelf Panel"));
-  STRNCPY_UTF8(pt->translation_context, BLT_I18NCONTEXT_DEFAULT_BPYRNA);
-  pt->description = N_("Display an asset shelf in a popover panel");
-  pt->draw = popover_panel_draw;
-  pt->poll = popover_panel_poll;
-  pt->listener = asset::list::asset_reading_region_listen_fn;
-  /* Move to have first asset item under cursor. */
-  pt->offset_units_xy.x = -(LEFT_COL_WIDTH_UNITS + 1.5f);
-  /* Offset so mouse is below search button, over the first row of assets. */
-  pt->offset_units_xy.y = 2.5f;
-  BLI_addtail(&region_type->paneltypes, pt);
-  WM_paneltype_add(pt);
+  /* Register the main asset shelf popover panel. */
+  {
+    PanelType *pt = MEM_new_zeroed<PanelType>(__func__);
+    STRNCPY_UTF8(pt->idname, "ASSETSHELF_PT_popover_panel");
+    STRNCPY_UTF8(pt->label, N_("Asset Shelf Panel"));
+    STRNCPY_UTF8(pt->translation_context, BLT_I18NCONTEXT_DEFAULT_BPYRNA);
+    pt->description = N_("Display an asset shelf in a popover panel");
+    pt->draw = popover_panel_draw;
+    pt->poll = popover_panel_poll;
+    pt->listener = asset_shelf_popover_listen;
+    /* Move to have first asset item under cursor. */
+    pt->offset_units_xy.x = -(LEFT_COL_WIDTH_UNITS + 1.5f);
+    /* Offset so mouse is below search button, over the first row of assets. */
+    pt->offset_units_xy.y = 2.5f;
+    BLI_addtail(&region_type->paneltypes, pt);
+    WM_paneltype_add(pt);
+  }
+
+  /* Register the display settings panel (opened from the gear icon). */
+  {
+    PanelType *pt = MEM_new_zeroed<PanelType>(__func__);
+    STRNCPY_UTF8(pt->idname, "ASSETSHELF_PT_popover_display");
+    STRNCPY_UTF8(pt->label, N_("Display Settings"));
+    STRNCPY_UTF8(pt->translation_context, BLT_I18NCONTEXT_DEFAULT_BPYRNA);
+    pt->description = N_("Adjust preview size and display options for the brush asset popup");
+    pt->draw = popover_display_panel_draw;
+    pt->poll = popover_display_panel_poll;
+    /* No listener needed — the parent popover handles redraws. */
+    BLI_addtail(&region_type->paneltypes, pt);
+    WM_paneltype_add(pt);
+  }
 }
 
 }  // namespace blender::ed::asset::shelf

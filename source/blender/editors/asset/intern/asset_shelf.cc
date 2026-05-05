@@ -246,7 +246,7 @@ static AssetShelf *update_active_shelf(const bContext &C,
   /* Case 2 (no active shelf or the poll of it isn't succeeding anymore. Poll all shelf types to
    * determine a new active one): */
   for (AssetShelf &shelf : shelf_regiondata.shelves) {
-    if (&shelf == shelf_regiondata.active_shelf) {
+    if (&shelf == shelf_regiondata.active_shelf || shelf.is_popup) {
       continue;
     }
 
@@ -963,6 +963,9 @@ void type_unlink(const Main &bmain, const AssetShelfType &shelf_type)
             continue;
           }
           for (AssetShelf &shelf : shelf_regiondata->shelves) {
+            if (shelf.is_popup) {
+              continue;
+            }
             if (shelf.type == &shelf_type) {
               shelf.type = nullptr;
             }

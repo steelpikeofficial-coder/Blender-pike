@@ -2505,6 +2505,12 @@ static void rna_def_asset_shelf(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Preview Size", "Size of the asset preview thumbnails in pixels");
   RNA_def_property_update(prop, NC_SPACE | ND_REGIONS_ASSET_SHELF, nullptr);
 
+  prop = RNA_def_property(srna, "popup_width_units", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "settings.popup_width_units");
+  RNA_def_property_range(prop, 20, 120);
+  RNA_def_property_ui_text(prop, "Popup Width", "Width of the popup grid area in UI units");
+  RNA_def_property_update(prop, NC_SPACE | ND_REGIONS_ASSET_SHELF, nullptr);
+
   prop = RNA_def_property(srna, "search_filter", PROP_STRING, PROP_NONE);
   RNA_def_property_string_sdna(prop, nullptr, "settings.search_string");
   RNA_def_property_ui_text(prop, "Display Filter", "Filter assets by name");
