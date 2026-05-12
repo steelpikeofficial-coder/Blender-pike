@@ -1292,6 +1292,8 @@ enum {
   IMAGEPAINT_MISSING_STENCIL = 1 << 3,
 };
 
+struct ImBuf;
+
 /** Texture/Image Editor. */
 struct ImagePaintSettings {
   Paint paint;
@@ -1307,12 +1309,17 @@ struct ImagePaintSettings {
   int mode = 0;
 
   /** Workaround until we support true layer masks. */
-  struct Image *stencil = nullptr;
+  struct Image *stencil;
   /** Clone layer for image mode for projective texture painting. */
-  struct Image *clone = nullptr;
+  struct Image *clone;
   /** Canvas when the explicit system is used for painting. */
   struct Image *canvas = nullptr;
-  float stencil_col[3] = {};
+  /** Selection mask for 2D painting (runtime only). */
+  void *selection_mask_display_tex;
+  void *selection_mask;
+  char use_selection_mask;
+  char _pad3[7];
+  float stencil_col[3];
   /** Dither amount used when painting on byte images. */
   float dither = 0;
   /** Display texture interpolation method. */

@@ -519,6 +519,17 @@ void PAINT_OT_add_texture_paint_slot(wmOperatorType *ot);
 void PAINT_OT_image_paint(wmOperatorType *ot);
 void PAINT_OT_add_simple_uvs(wmOperatorType *ot);
 
+/* paint_image_2d_select.cc */
+void PAINT_OT_image_select_all(wmOperatorType *ot);
+void PAINT_OT_image_select_none(wmOperatorType *ot);
+void PAINT_OT_image_select_box(wmOperatorType *ot);
+void PAINT_OT_image_select_lasso(wmOperatorType *ot);
+void PAINT_OT_image_select_circle(wmOperatorType *ot);
+void PAINT_OT_image_select_invert(wmOperatorType *ot);
+
+ImBuf *ED_image_paint_selection_mask_get(Scene *scene);
+void ED_image_paint_selection_mask_free(Scene *scene);
+
 /* paint_image_2d_curve_mask.cc */
 
 /**
@@ -557,7 +568,12 @@ void paint_curve_mask_cache_update(CurveMaskCache *curve_mask_cache,
                                    const Brush *brush,
                                    int diameter,
                                    float radius,
-                                   const float cursor_position[2]);
+                                   const float cursor_position[2],
+                                   const ImBuf *selection_mask,
+                                   bool use_selection_mask,
+                                   int image_width,
+                                   int image_height,
+                                   const float uv_origin[2]);
 
 /* `sculpt_uv.cc` */
 

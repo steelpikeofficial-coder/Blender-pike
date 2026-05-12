@@ -38,6 +38,7 @@
 #include "IMB_colormanagement.hh"
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
+#include "IMB_imbuf_types.hh"
 
 #include "WM_api.hh"
 #include "WM_types.hh"
@@ -47,6 +48,31 @@
 #include "../paint_intern.hh"
 
 namespace blender {
+
+static float paint_2d_selection_mask_sample(
+    const Scene *scene, const ImBuf *ibuf, int x, int y, const float uv_origin[2])
+{
+  const ImagePaintSettings *imapaint = &scene->toolsettings->imapaint;
+  if (!imapaint->use_selection_mask || imapaint->selection_mask == nullptr) {
+    return 1.0f;
+  }
+
+  const ImBuf *mask = static_cast<const ImBuf *>(imapaint->selection_mask);
+  const float u = uv_origin[0] + (float)x / (float)ibuf->x;
+  const float v = uv_origin[1] + (float)y / (float)ibuf->y;
+
+  /* The mask covers a 10x10 UDIM range (tiles 1001-1100). */
+  constexpr float MASK_UV_RANGE = 10.0f;
+
+  if (u < 0.0f || u >= MASK_UV_RANGE || v < 0.0f || v >= MASK_UV_RANGE) {
+    return 0.0f;
+  }
+
+  const int mx = std::clamp(int((u / MASK_UV_RANGE) * mask->x), 0, mask->x - 1);
+  const int my = std::clamp(int((v / MASK_UV_RANGE) * mask->y), 0, mask->y - 1);
+
+  return mask->float_buffer.data[size_t(my) * mask->x + mx];
+}
 
 /* Brush Painting for 2D image editor */
 
@@ -808,7 +834,17 @@ static void brush_painter_2d_refresh_cache(ImagePaintState *s,
   }
 
   /* Re-initialize the curve mask. Mask is always recreated due to the change of position. */
-  paint_curve_mask_cache_update(&cache->curve_mask_cache, brush, diameter, size, pos);
+  paint_curve_mask_cache_update(
+      &cache->curve_mask_cache,
+      brush,
+      diameter,
+      size,
+      pos,
+      static_cast<const ImBuf *>(s->scene->toolsettings->imapaint.selection_mask),
+      bool(s->scene->toolsettings->imapaint.use_selection_mask),
+      tile->canvas->x,
+      tile->canvas->y,
+      tile->uv_origin);
 
   /* detect if we need to recreate image brush buffer */
   if (diameter != cache->lastdiameter || (tex_rotation != cache->last_tex_rotation) || do_random ||
@@ -1413,7 +1449,6 @@ static int paint_2d_op(void *state,
       }
     }
     else {
-      /* no masking, composite brush directly onto canvas */
       IMB_rectblend_threaded(canvas,
                              canvas,
                              frombuf,
@@ -1762,13 +1797,15 @@ void paint_2d_stroke_done(void *ps)
   MEM_delete(s);
 }
 
-static void paint_2d_fill_add_pixel_byte(const int x_px,
+static void paint_2d_fill_add_pixel_byte(const Scene *scene,
+                                         const int x_px,
                                          const int y_px,
                                          ImBuf *ibuf,
                                          BLI_Stack *stack,
                                          BLI_bitmap *touched,
                                          const float color[4],
-                                         float threshold_sq)
+                                         float threshold_sq,
+                                         const float uv_origin[2])
 {
   size_t coordinate;
 
@@ -1779,6 +1816,13 @@ static void paint_2d_fill_add_pixel_byte(const int x_px,
   coordinate = size_t(y_px) * ibuf->x + x_px;
 
   if (!BLI_BITMAP_TEST(touched, coordinate)) {
+    if (scene->toolsettings->imapaint.use_selection_mask) {
+      if (paint_2d_selection_mask_sample(scene, ibuf, x_px, y_px, uv_origin) <= 0.0f) {
+        BLI_BITMAP_SET(touched, coordinate, true);
+        return;
+      }
+    }
+
     float color_f[4];
     const uchar *color_b = ibuf->byte_data() + 4 * coordinate;
     rgba_uchar_to_float(color_f, color_b);
@@ -1791,13 +1835,15 @@ static void paint_2d_fill_add_pixel_byte(const int x_px,
   }
 }
 
-static void paint_2d_fill_add_pixel_float(const int x_px,
+static void paint_2d_fill_add_pixel_float(const Scene *scene,
+                                          const int x_px,
                                           const int y_px,
                                           ImBuf *ibuf,
                                           BLI_Stack *stack,
                                           BLI_bitmap *touched,
                                           const float color[4],
-                                          float threshold_sq)
+                                          float threshold_sq,
+                                          const float uv_origin[2])
 {
   size_t coordinate;
 
@@ -1808,6 +1854,13 @@ static void paint_2d_fill_add_pixel_float(const int x_px,
   coordinate = size_t(y_px) * ibuf->x + x_px;
 
   if (!BLI_BITMAP_TEST(touched, coordinate)) {
+    if (scene->toolsettings->imapaint.use_selection_mask) {
+      if (paint_2d_selection_mask_sample(scene, ibuf, x_px, y_px, uv_origin) <= 0.0f) {
+        BLI_BITMAP_SET(touched, coordinate, true);
+        return;
+      }
+    }
+
     if (len_squared_v4v4(ibuf->float_data() + 4 * coordinate, color) <= threshold_sq) {
       BLI_stack_push(stack, &coordinate);
     }
@@ -1841,6 +1894,7 @@ void paint_2d_bucket_fill(const bContext *C,
   SpaceImage *sima = CTX_wm_space_image(C);
   Paint *paint = BKE_paint_get_active_from_context(C);
   Image *ima = sima->image;
+  Scene *scene = CTX_data_scene(C);
 
   ImagePaintState *s = static_cast<ImagePaintState *>(ps);
 
@@ -1862,6 +1916,7 @@ void paint_2d_bucket_fill(const bContext *C,
   paint_2d_transform_mouse(v2d, mouse_init, image_init);
 
   int tile_number = BKE_image_get_tile_from_pos(ima, image_init, image_init, uv_origin);
+  const bool use_selection_mask = scene->toolsettings->imapaint.use_selection_mask;
 
   ImageUser local_iuser, *iuser;
   if (s != nullptr) {
@@ -1897,27 +1952,69 @@ void paint_2d_bucket_fill(const bContext *C,
 
   if (!mouse_final || !br) {
     /* first case, no image UV, fill the whole image */
-    ED_imapaint_dirty_region(ima, ibuf, iuser, 0, 0, ibuf->x, ibuf->y, false);
+    BKE_image_release_ibuf(ima, ibuf, nullptr);
 
-    if (do_float) {
-      float *float_data = ibuf->float_data_for_write();
-      for (x_px = 0; x_px < ibuf->x; x_px++) {
-        for (y_px = 0; y_px < ibuf->y; y_px++) {
-          blend_color_mix_float(float_data + 4 * (size_t(y_px) * ibuf->x + x_px),
-                                float_data + 4 * (size_t(y_px) * ibuf->x + x_px),
-                                color_f);
+    for (ImageTile *tile = static_cast<ImageTile *>(ima->tiles.first); tile;
+         tile = tile->next) {
+      ImageUser tile_iuser;
+      BKE_imageuser_default(&tile_iuser);
+      tile_iuser.tile = tile->tile_number;
+
+      ImBuf *tile_ibuf = BKE_image_acquire_ibuf(ima, &tile_iuser, nullptr);
+      if (tile_ibuf == nullptr) {
+        continue;
+      }
+
+      const float tile_uv_origin[2] = {
+          float((tile->tile_number - 1001) % 10),
+          float((tile->tile_number - 1001) / 10)
+      };
+      const bool tile_do_float = (tile_ibuf->float_data() != nullptr);
+
+      ED_imapaint_dirty_region(ima, tile_ibuf, &tile_iuser, 0, 0, tile_ibuf->x, tile_ibuf->y, false);
+
+      if (tile_do_float) {
+        float *float_data = tile_ibuf->float_data_for_write();
+        for (x_px = 0; x_px < tile_ibuf->x; x_px++) {
+          for (y_px = 0; y_px < tile_ibuf->y; y_px++) {
+            const float mask_val = paint_2d_selection_mask_sample(
+                scene, tile_ibuf, x_px, y_px, tile_uv_origin);
+            if (mask_val <= 0.0f) {
+              continue;
+            }
+            float color_f_masked[4];
+            copy_v4_v4(color_f_masked, color_f);
+            mul_v4_fl(color_f_masked, mask_val);
+            blend_color_mix_float(float_data + 4 * (size_t(y_px) * tile_ibuf->x + x_px),
+                                  float_data + 4 * (size_t(y_px) * tile_ibuf->x + x_px),
+                                  color_f_masked);
+          }
         }
       }
-    }
-    else {
-      uchar *byte_data = ibuf->byte_data_for_write();
-      for (x_px = 0; x_px < ibuf->x; x_px++) {
-        for (y_px = 0; y_px < ibuf->y; y_px++) {
-          blend_color_mix_byte(byte_data + 4 * (size_t(y_px) * ibuf->x + x_px),
-                               byte_data + 4 * (size_t(y_px) * ibuf->x + x_px),
-                               reinterpret_cast<uchar *>(&color_b));
+      else {
+        uchar *byte_data = tile_ibuf->byte_data_for_write();
+        for (x_px = 0; x_px < tile_ibuf->x; x_px++) {
+          for (y_px = 0; y_px < tile_ibuf->y; y_px++) {
+            const float mask_val = paint_2d_selection_mask_sample(
+                scene, tile_ibuf, x_px, y_px, tile_uv_origin);
+            if (mask_val <= 0.0f) {
+              continue;
+            }
+            uchar color_b_masked[4];
+            float color_f_masked[4];
+            rgba_uchar_to_float(color_f_masked, reinterpret_cast<uchar *>(&color_b));
+            mul_v4_fl(color_f_masked, mask_val);
+            rgba_float_to_uchar(color_b_masked, color_f_masked);
+
+            blend_color_mix_byte(byte_data + 4 * (size_t(y_px) * tile_ibuf->x + x_px),
+                                 byte_data + 4 * (size_t(y_px) * tile_ibuf->x + x_px),
+                                 color_b_masked);
+          }
         }
       }
+
+      imapaint_image_update(sima, ima, tile_ibuf, &tile_iuser, false);
+      BKE_image_release_ibuf(ima, tile_ibuf, nullptr);
     }
   }
   else {
@@ -1935,8 +2032,87 @@ void paint_2d_bucket_fill(const bContext *C,
     x_px = image_init[0] * ibuf->x;
     y_px = image_init[1] * ibuf->y;
 
-    if (x_px >= ibuf->x || x_px < 0 || y_px > ibuf->y || y_px < 0) {
+    if (x_px >= ibuf->x || x_px < 0 || y_px >= ibuf->y || y_px < 0) {
       BKE_image_release_ibuf(ima, ibuf, nullptr);
+      return;
+    }
+
+    if (use_selection_mask) {
+      if (paint_2d_selection_mask_sample(scene, ibuf, x_px, y_px, uv_origin) <= 0.0f) {
+        BKE_image_release_ibuf(ima, ibuf, nullptr);
+        return;
+      }
+
+      BKE_image_release_ibuf(ima, ibuf, nullptr);
+
+      for (ImageTile *tile = static_cast<ImageTile *>(ima->tiles.first); tile;
+           tile = tile->next) {
+        ImageUser tile_iuser;
+        BKE_imageuser_default(&tile_iuser);
+        tile_iuser.tile = tile->tile_number;
+
+        ImBuf *tile_ibuf = BKE_image_acquire_ibuf(ima, &tile_iuser, nullptr);
+        if (tile_ibuf == nullptr) {
+          continue;
+        }
+
+        const float tile_uv_origin[2] = {
+            float((tile->tile_number - 1001) % 10),
+            float((tile->tile_number - 1001) / 10)
+        };
+        const bool tile_do_float = (tile_ibuf->float_data() != nullptr);
+
+        ED_imapaint_dirty_region(ima, tile_ibuf, &tile_iuser, 0, 0, tile_ibuf->x, tile_ibuf->y, false);
+
+        if (tile_do_float) {
+          float *float_data = tile_ibuf->float_data_for_write();
+          for (x_px = 0; x_px < tile_ibuf->x; x_px++) {
+            for (y_px = 0; y_px < tile_ibuf->y; y_px++) {
+              const float mask_val = paint_2d_selection_mask_sample(
+                  scene, tile_ibuf, x_px, y_px, tile_uv_origin);
+              if (mask_val <= 0.0f) {
+                continue;
+              }
+              float color_f_masked[4];
+              copy_v4_v4(color_f_masked, color_f);
+              mul_v4_fl(color_f_masked, mask_val);
+              IMB_blend_color_float(
+                  float_data + 4 * (size_t(y_px) * tile_ibuf->x + x_px),
+                  float_data + 4 * (size_t(y_px) * tile_ibuf->x + x_px),
+                  color_f_masked,
+                  IMB_BlendMode(br->blend));
+            }
+          }
+        }
+        else {
+          uchar *byte_data = tile_ibuf->byte_data_for_write();
+          for (x_px = 0; x_px < tile_ibuf->x; x_px++) {
+            for (y_px = 0; y_px < tile_ibuf->y; y_px++) {
+              const float mask_val = paint_2d_selection_mask_sample(
+                  scene, tile_ibuf, x_px, y_px, tile_uv_origin);
+              if (mask_val <= 0.0f) {
+                continue;
+              }
+              uchar color_b_masked[4];
+              float color_f_masked[4];
+              rgba_uchar_to_float(color_f_masked, reinterpret_cast<uchar *>(&color_b));
+              mul_v4_fl(color_f_masked, mask_val);
+              rgba_float_to_uchar(color_b_masked, color_f_masked);
+
+              IMB_blend_color_byte(byte_data + 4 * (size_t(y_px) * tile_ibuf->x + x_px),
+                                   byte_data + 4 * (size_t(y_px) * tile_ibuf->x + x_px),
+                                   color_b_masked,
+                                   IMB_BlendMode(br->blend));
+            }
+          }
+        }
+
+        imapaint_image_update(sima, ima, tile_ibuf, &tile_iuser, false);
+        BKE_image_release_ibuf(ima, tile_ibuf, nullptr);
+      }
+
+      ED_imapaint_clear_partial_redraw();
+      WM_event_add_notifier(C, NC_IMAGE | NA_EDITED, ima);
       return;
     }
 
@@ -1964,62 +2140,74 @@ void paint_2d_bucket_fill(const bContext *C,
       while (!BLI_stack_is_empty(stack)) {
         BLI_stack_pop(stack, &coordinate);
 
-        IMB_blend_color_float(ibuf->float_data_for_write() + 4 * (coordinate),
-                              ibuf->float_data_for_write() + 4 * (coordinate),
-                              color_f,
-                              IMB_BlendMode(br->blend));
-
         /* reconstruct the coordinates here */
         x_px = coordinate % width;
         y_px = coordinate / width;
 
+        float mask_val = paint_2d_selection_mask_sample(scene, ibuf, x_px, y_px, uv_origin);
+        float color_f_masked[4];
+        copy_v4_v4(color_f_masked, color_f);
+        mul_v4_fl(color_f_masked, mask_val);
+
+        IMB_blend_color_float(ibuf->float_data_for_write() + 4 * (coordinate),
+                              ibuf->float_data_for_write() + 4 * (coordinate),
+                              color_f_masked,
+                              IMB_BlendMode(br->blend));
+
         paint_2d_fill_add_pixel_float(
-            x_px - 1, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px - 1, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_float(
-            x_px - 1, y_px, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px - 1, y_px, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_float(
-            x_px - 1, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px - 1, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_float(
-            x_px, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_float(
-            x_px, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_float(
-            x_px + 1, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px + 1, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_float(
-            x_px + 1, y_px, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px + 1, y_px, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_float(
-            x_px + 1, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px + 1, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
       }
     }
     else {
       while (!BLI_stack_is_empty(stack)) {
         BLI_stack_pop(stack, &coordinate);
 
-        IMB_blend_color_byte(ibuf->byte_data_for_write() + 4 * coordinate,
-                             ibuf->byte_data_for_write() + 4 * coordinate,
-                             reinterpret_cast<uchar *>(&color_b),
-                             IMB_BlendMode(br->blend));
-
         /* reconstruct the coordinates here */
         x_px = coordinate % width;
         y_px = coordinate / width;
 
+        float mask_val = paint_2d_selection_mask_sample(scene, ibuf, x_px, y_px, uv_origin);
+        uchar color_b_masked[4];
+        float color_f_masked[4];
+        rgba_uchar_to_float(color_f_masked, reinterpret_cast<uchar *>(&color_b));
+        mul_v4_fl(color_f_masked, mask_val);
+        rgba_float_to_uchar(color_b_masked, color_f_masked);
+
+        IMB_blend_color_byte(ibuf->byte_data_for_write() + 4 * (coordinate),
+                             ibuf->byte_data_for_write() + 4 * (coordinate),
+                             color_b_masked,
+                             IMB_BlendMode(br->blend));
+
         paint_2d_fill_add_pixel_byte(
-            x_px - 1, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px - 1, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_byte(
-            x_px - 1, y_px, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px - 1, y_px, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_byte(
-            x_px - 1, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px - 1, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_byte(
-            x_px, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_byte(
-            x_px, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_byte(
-            x_px + 1, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px + 1, y_px - 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_byte(
-            x_px + 1, y_px, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px + 1, y_px, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
         paint_2d_fill_add_pixel_byte(
-            x_px + 1, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq);
+            scene, x_px + 1, y_px + 1, ibuf, stack, touched, pixel_color, threshold_sq, uv_origin);
       }
     }
 
@@ -2046,115 +2234,132 @@ void paint_2d_gradient_fill(
   int x_px, y_px;
   uint color_b;
   float color_f[4];
-  float image_init[2], image_final[2];
+  float image_init[2], image_final[2], image_init_abs[2], image_final_abs[2];
   float tangent[2];
   float line_len_sq_inv, line_len;
   const float brush_alpha = BKE_brush_alpha_get(s->paint, br);
 
   bool do_float;
 
-  if (ima == nullptr) {
+  if (ima == nullptr || s == nullptr) {
     return;
   }
 
-  float uv_origin[2];
-  int tile_number = BKE_image_get_tile_from_pos(ima, image_init, image_init, uv_origin);
-  ImageUser *iuser = paint_2d_get_tile_iuser(s, tile_number);
-  if (!iuser) {
-    return;
-  }
+  paint_2d_transform_mouse(s->v2d, mouse_final, image_final_abs);
+  paint_2d_transform_mouse(s->v2d, mouse_init, image_init_abs);
 
-  ibuf = BKE_image_acquire_ibuf(ima, iuser, nullptr);
-  if (ibuf == nullptr) {
-    return;
-  }
+  for (int i = 0; i < s->num_tiles; i++) {
+    ImagePaintTile *tile = &s->tiles[i];
+    if (tile->state != PAINT2D_TILE_READY) {
+      continue;
+    }
 
-  paint_2d_transform_mouse(s->v2d, mouse_final, image_final);
-  paint_2d_transform_mouse(s->v2d, mouse_init, image_init);
-  sub_v2_v2(image_init, uv_origin);
-  sub_v2_v2(image_final, uv_origin);
+    ibuf = tile->canvas;
+    const float *uv_origin = tile->uv_origin;
+    ImageUser *iuser = &tile->iuser;
 
-  image_final[0] *= ibuf->x;
-  image_final[1] *= ibuf->y;
+    copy_v2_v2(image_init, image_init_abs);
+    copy_v2_v2(image_final, image_final_abs);
 
-  image_init[0] *= ibuf->x;
-  image_init[1] *= ibuf->y;
+    sub_v2_v2(image_init, uv_origin);
+    sub_v2_v2(image_final, uv_origin);
 
-  /* some math to get needed gradient variables */
-  sub_v2_v2v2(tangent, image_final, image_init);
-  line_len = len_squared_v2(tangent);
-  line_len_sq_inv = 1.0f / line_len;
-  line_len = sqrtf(line_len);
+    image_final[0] *= ibuf->x;
+    image_final[1] *= ibuf->y;
 
-  do_float = (ibuf->float_data() != nullptr);
+    image_init[0] *= ibuf->x;
+    image_init[1] *= ibuf->y;
 
-  /* this will be substituted by something else when selection is available */
-  ED_imapaint_dirty_region(ima, ibuf, iuser, 0, 0, ibuf->x, ibuf->y, false);
+    /* some math to get needed gradient variables */
+    sub_v2_v2v2(tangent, image_final, image_init);
+    line_len = len_squared_v2(tangent);
+    line_len_sq_inv = 1.0f / line_len;
+    line_len = sqrtf(line_len);
 
-  if (do_float) {
-    float *float_data = ibuf->float_data_for_write();
-    for (x_px = 0; x_px < ibuf->x; x_px++) {
-      for (y_px = 0; y_px < ibuf->y; y_px++) {
-        float f;
-        const float p[2] = {x_px - image_init[0], y_px - image_init[1]};
+    do_float = (ibuf->float_data() != nullptr);
 
-        switch (br->gradient_fill_mode) {
-          case BRUSH_GRADIENT_LINEAR: {
-            f = dot_v2v2(p, tangent) * line_len_sq_inv;
-            break;
+    /* this will be substituted by something else when selection is available */
+    ED_imapaint_dirty_region(ima, ibuf, iuser, 0, 0, ibuf->x, ibuf->y, false);
+
+    if (do_float) {
+      float *float_data = ibuf->float_data_for_write();
+      for (x_px = 0; x_px < ibuf->x; x_px++) {
+        for (y_px = 0; y_px < ibuf->y; y_px++) {
+          float f;
+          const float p[2] = {x_px - image_init[0], y_px - image_init[1]};
+
+          switch (br->gradient_fill_mode) {
+            case BRUSH_GRADIENT_LINEAR: {
+              f = dot_v2v2(p, tangent) * line_len_sq_inv;
+              break;
+            }
+            case BRUSH_GRADIENT_RADIAL:
+            default: {
+              f = len_v2(p) / line_len;
+              break;
+            }
           }
-          case BRUSH_GRADIENT_RADIAL:
-          default: {
-            f = len_v2(p) / line_len;
-            break;
-          }
+          BKE_colorband_evaluate(br->gradient, f, color_f);
+          /* convert to premultiplied */
+          mul_v3_fl(color_f, color_f[3]);
+          color_f[3] *= brush_alpha;
+
+          const float mask_val = paint_2d_selection_mask_sample(
+              s->scene, ibuf, x_px, y_px, uv_origin);
+          float color_f_masked[4];
+          copy_v4_v4(color_f_masked, color_f);
+          mul_v4_fl(color_f_masked, mask_val);
+
+          IMB_blend_color_float(float_data + 4 * (size_t(y_px) * ibuf->x + x_px),
+                                float_data + 4 * (size_t(y_px) * ibuf->x + x_px),
+                                color_f_masked,
+                                IMB_BlendMode(br->blend));
         }
-        BKE_colorband_evaluate(br->gradient, f, color_f);
-        /* convert to premultiplied */
-        mul_v3_fl(color_f, color_f[3]);
-        color_f[3] *= brush_alpha;
-        IMB_blend_color_float(float_data + 4 * (size_t(y_px) * ibuf->x + x_px),
-                              float_data + 4 * (size_t(y_px) * ibuf->x + x_px),
-                              color_f,
-                              IMB_BlendMode(br->blend));
       }
     }
-  }
-  else {
-    uchar *byte_data = ibuf->byte_data_for_write();
-    for (x_px = 0; x_px < ibuf->x; x_px++) {
-      for (y_px = 0; y_px < ibuf->y; y_px++) {
-        float f;
-        const float p[2] = {x_px - image_init[0], y_px - image_init[1]};
+    else {
+      uchar *byte_data = ibuf->byte_data_for_write();
+      for (x_px = 0; x_px < ibuf->x; x_px++) {
+        for (y_px = 0; y_px < ibuf->y; y_px++) {
+          float f;
+          const float p[2] = {x_px - image_init[0], y_px - image_init[1]};
 
-        switch (br->gradient_fill_mode) {
-          case BRUSH_GRADIENT_LINEAR: {
-            f = dot_v2v2(p, tangent) * line_len_sq_inv;
-            break;
+          switch (br->gradient_fill_mode) {
+            case BRUSH_GRADIENT_LINEAR: {
+              f = dot_v2v2(p, tangent) * line_len_sq_inv;
+              break;
+            }
+            case BRUSH_GRADIENT_RADIAL:
+            default: {
+              f = len_v2(p) / line_len;
+              break;
+            }
           }
-          case BRUSH_GRADIENT_RADIAL:
-          default: {
-            f = len_v2(p) / line_len;
-            break;
-          }
+
+          BKE_colorband_evaluate(br->gradient, f, color_f);
+          IMB_colormanagement_scene_linear_to_colorspace_v3(color_f, ibuf->byte_buffer.colorspace);
+          rgba_float_to_uchar(reinterpret_cast<uchar *>(&color_b), color_f);
+          (reinterpret_cast<uchar *>(&color_b))[3] *= brush_alpha;
+
+          const float mask_val = paint_2d_selection_mask_sample(
+              s->scene, ibuf, x_px, y_px, uv_origin);
+          uchar color_b_masked[4];
+          float color_f_masked[4];
+          rgba_uchar_to_float(color_f_masked, reinterpret_cast<uchar *>(&color_b));
+          mul_v4_fl(color_f_masked, mask_val);
+          rgba_float_to_uchar(color_b_masked, color_f_masked);
+
+          IMB_blend_color_byte(byte_data + 4 * (size_t(y_px) * ibuf->x + x_px),
+                               byte_data + 4 * (size_t(y_px) * ibuf->x + x_px),
+                               color_b_masked,
+                               IMB_BlendMode(br->blend));
         }
-
-        BKE_colorband_evaluate(br->gradient, f, color_f);
-        IMB_colormanagement_scene_linear_to_colorspace_v3(color_f, ibuf->byte_buffer.colorspace);
-        rgba_float_to_uchar(reinterpret_cast<uchar *>(&color_b), color_f);
-        (reinterpret_cast<uchar *>(&color_b))[3] *= brush_alpha;
-        IMB_blend_color_byte(byte_data + 4 * (size_t(y_px) * ibuf->x + x_px),
-                             byte_data + 4 * (size_t(y_px) * ibuf->x + x_px),
-                             reinterpret_cast<uchar *>(&color_b),
-                             IMB_BlendMode(br->blend));
       }
     }
-  }
 
-  imapaint_image_update(sima, ima, ibuf, iuser, false);
+    imapaint_image_update(sima, ima, ibuf, iuser, false);
+}
   ED_imapaint_clear_partial_redraw();
-
-  BKE_image_release_ibuf(ima, ibuf, nullptr);
 
   WM_event_add_notifier(C, NC_IMAGE | NA_EDITED, ima);
 }

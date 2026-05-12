@@ -2115,6 +2115,88 @@ class _defs_texture_paint:
         )
 
 
+class _defs_image_paint_select:
+
+    @ToolDef.from_fn
+    def box():
+        def draw_settings(_context, layout, tool):
+            props = tool.operator_properties("paint.image_select_box")
+            row = layout.row()
+            row.use_property_split = False
+            row.prop(props, "mode", text="", expand=True, icon_only=True)
+        return dict(
+            idname="builtin.select_box",
+            label="Select Box",
+            icon="ops.generic.select_box",
+            widget=None,
+            keymap="Image Editor Tool: Paint, Select Box",
+            draw_settings=draw_settings,
+        )
+
+    @ToolDef.from_fn
+    def lasso():
+        def draw_settings(_context, layout, tool):
+            props = tool.operator_properties("paint.image_select_lasso")
+            row = layout.row()
+            row.use_property_split = False
+            row.prop(props, "mode", text="", expand=True, icon_only=True)
+        return dict(
+            idname="builtin.select_lasso",
+            label="Select Lasso",
+            icon="ops.generic.select_lasso",
+            widget=None,
+            keymap="Image Editor Tool: Paint, Select Lasso",
+            draw_settings=draw_settings,
+        )
+
+    @ToolDef.from_fn
+    def circle():
+        def draw_settings(_context, layout, tool):
+            props = tool.operator_properties("paint.image_select_circle")
+            row = layout.row()
+            row.use_property_split = False
+            row.prop(props, "mode", text="", expand=True, icon_only=True)
+            row.prop(props, "radius")
+        return dict(
+            idname="builtin.select_circle",
+            label="Select Circle",
+            icon="ops.generic.select_circle",
+            widget=None,
+            keymap="Image Editor Tool: Paint, Select Circle",
+            draw_settings=draw_settings,
+        )
+
+    @ToolDef.from_fn
+    def invert():
+        return dict(
+            idname="paint.image_select_invert",
+            label="Invert Selection",
+            icon="ops.generic.select_inverse",
+            widget=None,
+            keymap=(),
+        )
+
+    @ToolDef.from_fn
+    def all():
+        return dict(
+            idname="paint.image_select_all",
+            label="Select All",
+            icon="ops.generic.select_all",
+            widget=None,
+            keymap=(),
+        )
+
+    @ToolDef.from_fn
+    def none():
+        return dict(
+            idname="paint.image_select_none",
+            label="Deselect All",
+            icon="ops.generic.deselect_all",
+            widget=None,
+            keymap=(),
+        )
+
+
 class _defs_weight_paint:
 
     @staticmethod
@@ -3595,6 +3677,12 @@ class IMAGE_PT_tools_active(ToolSelectPanelHelper, Panel):
             _defs_texture_paint.clone,
             _defs_texture_paint.fill,
             _defs_texture_paint.mask,
+            None,
+            (
+                _defs_image_paint_select.box,
+                _defs_image_paint_select.circle,
+                _defs_image_paint_select.lasso,
+            ),
             None,
             *_tools_annotate,
         ],

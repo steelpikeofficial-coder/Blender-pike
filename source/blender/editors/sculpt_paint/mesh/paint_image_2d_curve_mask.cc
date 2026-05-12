@@ -9,6 +9,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "DNA_brush_types.h"
+#include "IMB_imbuf_types.hh"
 
 #include "BKE_brush.hh"
 
@@ -52,7 +53,12 @@ static void update_curve_mask(CurveMaskCache *curve_mask_cache,
                               const Brush *brush,
                               const int diameter,
                               const float radius,
-                              const float cursor_position[2])
+                              const float cursor_position[2],
+                              const ImBuf *selection_mask,
+                              bool use_selection_mask,
+                              int image_width,
+                              int image_height,
+                              const float uv_origin[2])
 {
   BLI_assert(curve_mask_cache->curve_mask != nullptr);
   int offset = int(floorf(diameter / 2.0f));
@@ -104,7 +110,41 @@ static void update_curve_mask(CurveMaskCache *curve_mask_cache,
         }
         pixel_xy[0] += aa_step;
       }
-      *m = ushort(total_weight * weight_factor);
+      float final_weight = total_weight * weight_factor;
+
+      /* Apply selection mask if enabled.
+       * The selection mask is in fixed resolution (2048x2048) representing normalized view space (0..1).
+       * We convert from image pixel coordinates to normalized space, then to mask coordinates. */
+      if (use_selection_mask && selection_mask && selection_mask->float_buffer.data &&
+          image_width > 0 && image_height > 0)
+      {
+        /* Calculate the global position of this pixel in image space. */
+        int gx = int(floorf(cursor_position[0])) - offset + x;
+        int gy = int(floorf(cursor_position[1])) - offset + y;
+
+        /* Calculate the absolute UV position of this pixel. */
+        float abs_u = uv_origin[0] + float(gx) / float(image_width);
+        float abs_v = uv_origin[1] + float(gy) / float(image_height);
+
+        /* The mask covers a 10x10 UDIM range (tiles 1001-1100). */
+        constexpr float MASK_UV_RANGE = 10.0f;
+
+        /* Convert from absolute UV to mask coordinates. */
+        int mx = int((abs_u / MASK_UV_RANGE) * selection_mask->x);
+        int my = int((abs_v / MASK_UV_RANGE) * selection_mask->y);
+
+        if (mx >= 0 && mx < selection_mask->x && my >= 0 && my < selection_mask->y) {
+          float mask_val = selection_mask->float_buffer.data[my * selection_mask->x + mx];
+          /* Only paint where mask value is > 0 (selected area). */
+          final_weight *= mask_val;
+        }
+        else {
+          /* Outside mask bounds = no paint. */
+          final_weight = 0.0f;
+        }
+      }
+
+      *m = ushort(final_weight);
     }
   }
 }
@@ -163,21 +203,16 @@ static void curve_mask_allocate(CurveMaskCache *curve_mask_cache, const int diam
   curve_mask_cache->curve_mask_size = curve_mask_size;
 }
 
-}  // namespace ed::sculpt_paint
-
-using namespace blender::ed::sculpt_paint;
-
-void paint_curve_mask_cache_free_data(CurveMaskCache *curve_mask_cache)
-{
-  sampled_curve_free(curve_mask_cache);
-  curve_mask_free(curve_mask_cache);
-}
-
 void paint_curve_mask_cache_update(CurveMaskCache *curve_mask_cache,
                                    const Brush *brush,
                                    const int diameter,
                                    const float radius,
-                                   const float cursor_position[2])
+                                   const float cursor_position[2],
+                                   const ImBuf *selection_mask,
+                                   bool use_selection_mask,
+                                   int image_width,
+                                   int image_height,
+                                   const float uv_origin[2])
 {
   if (!is_sampled_curve_valid(curve_mask_cache, brush)) {
     update_sampled_curve(curve_mask_cache, brush);
@@ -187,7 +222,47 @@ void paint_curve_mask_cache_update(CurveMaskCache *curve_mask_cache,
     curve_mask_free(curve_mask_cache);
     curve_mask_allocate(curve_mask_cache, diameter);
   }
-  update_curve_mask(curve_mask_cache, brush, diameter, radius, cursor_position);
+  update_curve_mask(curve_mask_cache,
+                    brush,
+                    diameter,
+                    radius,
+                    cursor_position,
+                    selection_mask,
+                    use_selection_mask,
+                    image_width,
+                    image_height,
+                    uv_origin);
+}
+
+}  // namespace ed::sculpt_paint
+
+void paint_curve_mask_cache_free_data(CurveMaskCache *curve_mask_cache)
+{
+  ed::sculpt_paint::sampled_curve_free(curve_mask_cache);
+  ed::sculpt_paint::curve_mask_free(curve_mask_cache);
+}
+
+void paint_curve_mask_cache_update(CurveMaskCache *curve_mask_cache,
+                                   const Brush *brush,
+                                   const int diameter,
+                                   const float radius,
+                                   const float cursor_position[2],
+                                   const ImBuf *selection_mask,
+                                   bool use_selection_mask,
+                                   int image_width,
+                                   int image_height,
+                                   const float uv_origin[2])
+{
+  ed::sculpt_paint::paint_curve_mask_cache_update(curve_mask_cache,
+                                                  brush,
+                                                  diameter,
+                                                  radius,
+                                                  cursor_position,
+                                                  selection_mask,
+                                                  use_selection_mask,
+                                                  image_width,
+                                                  image_height,
+                                                  uv_origin);
 }
 
 }  // namespace blender

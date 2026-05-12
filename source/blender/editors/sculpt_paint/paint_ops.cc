@@ -670,6 +670,14 @@ void ED_operatortypes_paint()
   WM_operatortype_append(mask::PAINT_OT_mask_box_gesture);
   WM_operatortype_append(mask::PAINT_OT_mask_line_gesture);
   WM_operatortype_append(mask::PAINT_OT_mask_polyline_gesture);
+
+  /* image selection */
+  WM_operatortype_append(PAINT_OT_image_select_all);
+  WM_operatortype_append(PAINT_OT_image_select_none);
+  WM_operatortype_append(PAINT_OT_image_select_box);
+  WM_operatortype_append(PAINT_OT_image_select_lasso);
+  WM_operatortype_append(PAINT_OT_image_select_circle);
+  WM_operatortype_append(PAINT_OT_image_select_invert);
 }
 
 void ED_keymap_paint(wmKeyConfig *keyconf)

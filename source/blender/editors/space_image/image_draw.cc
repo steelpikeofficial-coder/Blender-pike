@@ -22,7 +22,9 @@
 #include "BLI_utildefines.h"
 
 #include "IMB_colormanagement.hh"
+#include "IMB_imbuf.hh"
 #include "IMB_imbuf_enums.h"
+#include "IMB_imbuf_types.hh"
 #include "IMB_moviecache.hh"
 
 #include "BKE_context.hh"
@@ -34,6 +36,7 @@
 #include "GPU_immediate.hh"
 #include "GPU_immediate_util.hh"
 #include "GPU_matrix.hh"
+#include "GPU_shader.hh"
 #include "GPU_state.hh"
 
 #include "BLF_api.hh"
@@ -435,6 +438,139 @@ void draw_image_sample_line(SpaceImage *sima)
   }
 }
 
+void draw_image_paint_selection_mask(const bContext *C, ARegion *region)
+{
+  SpaceImage *sima = CTX_wm_space_image(C);
+  if (sima->mode != SI_MODE_PAINT) {
+    return;
+  }
+
+  Scene *scene = CTX_data_scene(C);
+  ImagePaintSettings *imapaint = &scene->toolsettings->imapaint;
+  
+  if (!imapaint->use_selection_mask) {
+    return;
+  }
+
+  ImBuf *mask = static_cast<ImBuf *>(imapaint->selection_mask);
+  if (!mask || !mask->float_buffer.data) {
+    return;
+  }
+
+  /* Setup drawing in region pixel space. */
+  GPU_matrix_push_projection();
+  ED_region_pixelspace(region);
+  
+  GPUVertFormat *format = immVertexFormat();
+  uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  
+  immBindBuiltinProgram(GPU_SHADER_3D_LINE_DASHED_UNIFORM_COLOR);
+  
+  float viewport_size[4];
+  GPU_viewport_size_get_f(viewport_size);
+  immUniform2f("viewport_size", viewport_size[2], viewport_size[3]);
+  immUniform1i("colors_len", 2);  /* Two-color dashed line. */
+  immUniform4f("color", 0.4f, 0.4f, 0.4f, 1.0f);   /* Dark gray */
+  immUniform4f("color2", 1.0f, 1.0f, 1.0f, 1.0f);  /* White */
+  immUniform1f("dash_width", 8.0f);
+  immUniform1f("udash_factor", 0.5f);
+  
+  GPU_line_width(1.0f);
+  GPU_blend(GPU_BLEND_ALPHA);
+
+  /* Draw selection border as continuous lines.
+   * The mask covers a 10x10 UDIM range (tiles 1001-1100).
+   * We convert from mask space to absolute UV space, then to region space. */
+  constexpr float MASK_UV_RANGE = 10.0f;
+  
+  immBeginAtMost(GPU_PRIM_LINES, mask->x * mask->y * 2);
+  
+  float *data = mask->float_buffer.data;
+  
+  /* Draw horizontal edges (top and bottom of selected regions). */
+  for (int y = 0; y <= mask->y; y++) {
+    int x_start = -1;
+    for (int x = 0; x <= mask->x; x++) {
+      bool is_edge = false;
+      
+      /* Check if this is a horizontal edge between selected and unselected. */
+      if (y < mask->y && x < mask->x) {
+        bool top_selected = (y > 0) ? (data[(y - 1) * mask->x + x] > 0.5f) : false;
+        bool bottom_selected = (data[y * mask->x + x] > 0.5f);
+        is_edge = (top_selected != bottom_selected);
+      }
+      
+      if (is_edge) {
+        if (x_start < 0) {
+          x_start = x;  /* Start of horizontal line. */
+        }
+      }
+      else {
+        if (x_start >= 0) {
+          /* End of horizontal line - draw it. */
+          /* Convert from mask space to normalized view space (0..1). */
+          float fx1 = (float(x_start) / float(mask->x)) * MASK_UV_RANGE;
+          float fx2 = (float(x) / float(mask->x)) * MASK_UV_RANGE;
+          float fy = (float(y) / float(mask->y)) * MASK_UV_RANGE;
+          
+          int rx1, ry1, rx2, ry2;
+          ui::view2d_view_to_region(&region->v2d, fx1, fy, &rx1, &ry1);
+          ui::view2d_view_to_region(&region->v2d, fx2, fy, &rx2, &ry2);
+          
+          immVertex2f(pos, float(rx1), float(ry1));
+          immVertex2f(pos, float(rx2), float(ry2));
+          
+          x_start = -1;
+        }
+      }
+    }
+  }
+  
+  /* Draw vertical edges (left and right of selected regions). */
+  for (int x = 0; x <= mask->x; x++) {
+    int y_start = -1;
+    for (int y = 0; y <= mask->y; y++) {
+      bool is_edge = false;
+      
+      /* Check if this is a vertical edge between selected and unselected. */
+      if (x < mask->x && y < mask->y) {
+        bool left_selected = (x > 0) ? (data[y * mask->x + (x - 1)] > 0.5f) : false;
+        bool right_selected = (data[y * mask->x + x] > 0.5f);
+        is_edge = (left_selected != right_selected);
+      }
+      
+      if (is_edge) {
+        if (y_start < 0) {
+          y_start = y;  /* Start of vertical line. */
+        }
+      }
+      else {
+        if (y_start >= 0) {
+          /* End of vertical line - draw it. */
+          /* Convert from mask space to normalized view space (0..1). */
+          float fx = (float(x) / float(mask->x)) * MASK_UV_RANGE;
+          float fy1 = (float(y_start) / float(mask->y)) * MASK_UV_RANGE;
+          float fy2 = (float(y) / float(mask->y)) * MASK_UV_RANGE;
+          
+          int rx1, ry1, rx2, ry2;
+          ui::view2d_view_to_region(&region->v2d, fx, fy1, &rx1, &ry1);
+          ui::view2d_view_to_region(&region->v2d, fx, fy2, &rx2, &ry2);
+          
+          immVertex2f(pos, float(rx1), float(ry1));
+          immVertex2f(pos, float(rx2), float(ry2));
+          
+          y_start = -1;
+        }
+      }
+    }
+  }
+  
+  immEnd();
+  immUnbindProgram();
+
+  GPU_matrix_pop_projection();
+}
+
 void draw_image_main_helpers(const bContext *C, ARegion *region)
 {
   SpaceImage *sima = CTX_wm_space_image(C);
@@ -455,6 +591,9 @@ void draw_image_main_helpers(const bContext *C, ARegion *region)
       draw_image_uv_custom_region(region, ts->uv_custom_region);
     }
   }
+
+  /* Selection Mask Overlay */
+  draw_image_paint_selection_mask(C, region);
 }
 
 bool ED_space_image_show_cache(const SpaceImage *sima)

@@ -7318,6 +7318,47 @@ def km_image_editor_tool_mask_primitive_circle(params):
     )
 
 
+# Tool System (Paint Editor)
+
+def km_image_editor_tool_paint_select_box(params, *, fallback):
+    return (
+        _fallback_id("Image Editor Tool: Paint, Select Box", fallback),
+        {"space_type": 'IMAGE_EDITOR', "region_type": 'WINDOW'},
+        {"items": [
+            *([] if (fallback and not params.use_fallback_tool) else _template_items_tool_select_actions_simple(
+                "paint.image_select_box",
+                **(params.select_tweak_event if (fallback and params.use_fallback_tool_select_mouse) else
+                   params.tool_tweak_event))),
+        ]},
+    )
+
+
+def km_image_editor_tool_paint_select_circle(params, *, fallback):
+    return (
+        _fallback_id("Image Editor Tool: Paint, Select Circle", fallback),
+        {"space_type": 'IMAGE_EDITOR', "region_type": 'WINDOW'},
+        {"items": [
+            *([] if (fallback and not params.use_fallback_tool) else _template_items_tool_select_actions_simple(
+                "paint.image_select_circle",
+                **(params.select_tweak_event if (fallback and params.use_fallback_tool_select_mouse) else
+                   params.tool_tweak_event))),
+        ]},
+    )
+
+
+def km_image_editor_tool_paint_select_lasso(params, *, fallback):
+    return (
+        _fallback_id("Image Editor Tool: Paint, Select Lasso", fallback),
+        {"space_type": 'IMAGE_EDITOR', "region_type": 'WINDOW'},
+        {"items": [
+            *([] if (fallback and not params.use_fallback_tool) else _template_items_tool_select_actions_simple(
+                "paint.image_select_lasso",
+                **(params.select_tweak_event if (fallback and params.use_fallback_tool_select_mouse) else
+                   params.tool_tweak_event))),
+        ]},
+    )
+
+
 # ------------------------------------------------------------------------------
 # Tool System (Node Editor)
 
@@ -9093,6 +9134,9 @@ def generate_keymaps(params=None):
         km_image_editor_tool_mask_transform(params),
         km_image_editor_tool_mask_primitive_circle(params),
         km_image_editor_tool_mask_primitive_square(params),
+        *(km_image_editor_tool_paint_select_box(params, fallback=fallback) for fallback in (False, True)),
+        *(km_image_editor_tool_paint_select_circle(params, fallback=fallback) for fallback in (False, True)),
+        *(km_image_editor_tool_paint_select_lasso(params, fallback=fallback) for fallback in (False, True)),
         *(km_node_editor_tool_select(params, fallback=fallback) for fallback in (False, True)),
         *(km_node_editor_tool_select_box(params, fallback=fallback) for fallback in (False, True)),
         *(km_node_editor_tool_select_lasso(params, fallback=fallback) for fallback in (False, True)),
