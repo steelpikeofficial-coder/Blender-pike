@@ -12,6 +12,8 @@
 #include "BLI_rect.h"
 #include "BLI_utildefines.h"
 
+#include <climits>
+
 #include "DNA_scene_types.h"
 
 #include "BKE_context.hh"
@@ -255,9 +257,15 @@ static wmOperatorStatus image_select_box_exec(bContext *C, wmOperator *op)
   rctf rectf;
   WM_operator_properties_border_to_rctf(op, &rectf);
 
-  if (BLI_rctf_size_x(&rectf) == 0.0f && BLI_rctf_size_y(&rectf) == 0.0f) {
-    /* Click without drag: Deselect all. */
-    image_paint_selection_reset(C);
+  bool is_simple_click = RNA_boolean_get(op->ptr, "is_simple_click");
+  float size_x = BLI_rctf_size_x(&rectf);
+  float size_y = BLI_rctf_size_y(&rectf);
+  if (is_simple_click || (size_x == 0.0f && size_y == 0.0f)) {
+    /* Simple click without drag: Reset selection if there is an active selection. */
+    ImagePaintSettings *imapaint = &scene->toolsettings->imapaint;
+    if (imapaint->use_selection_mask) {
+      image_paint_selection_reset(C);
+    }
     return OPERATOR_FINISHED;
   }
 
@@ -310,30 +318,35 @@ static wmOperatorStatus image_select_box_exec(bContext *C, wmOperator *op)
   return OPERATOR_FINISHED;
 }
 
+
+
+/**
+ * Invoke function for box - stores initial mouse position to detect simple clicks.
+ */
+static wmOperatorStatus image_select_box_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  /* Store initial mouse position to detect simple click vs drag. */
+  RNA_int_set(op->ptr, "click_x", event->xy[0]);
+  RNA_int_set(op->ptr, "click_y", event->xy[1]);
+  /* Assume simple click until mouse moves beyond threshold. */
+  RNA_boolean_set(op->ptr, "is_simple_click", true);
+  return WM_gesture_box_invoke(C, op, event);
+}
+
 static wmOperatorStatus image_select_box_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
   wmGesture *gesture = static_cast<wmGesture *>(op->customdata);
-  if (gesture) {
-    bool is_confirm = false;
-    if (event->type == EVT_MODAL_MAP) {
-      if (ELEM(event->val, GESTURE_MODAL_SELECT, GESTURE_MODAL_DESELECT)) {
-        is_confirm = true;
-      }
-    }
-    else if (event->type == LEFTMOUSE && event->val == KM_RELEASE) {
-      is_confirm = true;
-    }
 
-    if (is_confirm) {
-      rcti *rect = static_cast<rcti *>(gesture->customdata);
-      if (rect->xmin == rect->xmax && rect->ymin == rect->ymax) {
-        image_paint_selection_reset(C);
-        WM_gesture_end(CTX_wm_window(C), gesture);
-        op->customdata = nullptr;
-        return OPERATOR_FINISHED;
-      }
+  /* Track mouse movement via MOUSEMOVE events.
+   * If mouse moves beyond threshold, mark as drag (not simple click). */
+  if (event->type == MOUSEMOVE && gesture) {
+    int start_x = RNA_int_get(op->ptr, "click_x");
+    int start_y = RNA_int_get(op->ptr, "click_y");
+    if (abs(event->xy[0] - start_x) > 3 || abs(event->xy[1] - start_y) > 3) {
+      RNA_boolean_set(op->ptr, "is_simple_click", false);
     }
   }
+
   return WM_gesture_box_modal(C, op, event);
 }
 
@@ -343,7 +356,7 @@ void PAINT_OT_image_select_box(wmOperatorType *ot)
   ot->idname = "PAINT_OT_image_select_box";
   ot->description = "Select a rectangular region of the image";
 
-  ot->invoke = WM_gesture_box_invoke;
+  ot->invoke = image_select_box_invoke;
   ot->modal = image_select_box_modal;
   ot->exec = image_select_box_exec;
   ot->cancel = WM_gesture_box_cancel;
@@ -353,6 +366,11 @@ void PAINT_OT_image_select_box(wmOperatorType *ot)
 
   WM_operator_properties_gesture_box(ot);
   WM_operator_properties_select_operation_simple(ot);
+
+  /* Internal properties to track simple clicks. */
+  RNA_def_boolean(ot->srna, "is_simple_click", false, "Simple Click", "Click without drag");
+  RNA_def_int(ot->srna, "click_x", 0, INT_MIN, INT_MAX, "Click X", "", INT_MIN, INT_MAX);
+  RNA_def_int(ot->srna, "click_y", 0, INT_MIN, INT_MAX, "Click Y", "", INT_MIN, INT_MAX);
 }
 
 /* -------------------------------------------------------------------- */
@@ -406,10 +424,53 @@ static void fill_polygon_float(ImBuf *ibuf, Span<int2> points, float color)
   }
 }
 
+/**
+ * Invoke function for lasso - stores initial mouse position to detect simple clicks.
+ */
+static wmOperatorStatus image_select_lasso_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  RNA_int_set(op->ptr, "click_x", event->xy[0]);
+  RNA_int_set(op->ptr, "click_y", event->xy[1]);
+  /* Assume simple click until mouse moves beyond threshold. */
+  RNA_boolean_set(op->ptr, "is_simple_click", true);
+  return WM_gesture_lasso_invoke(C, op, event);
+}
+
+/**
+ * Modal function for lasso - detects simple click and resets selection.
+ */
+static wmOperatorStatus image_select_lasso_modal(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  wmGesture *gesture = static_cast<wmGesture *>(op->customdata);
+
+  /* Track mouse movement via MOUSEMOVE events.
+   * If mouse moves beyond threshold, mark as drag (not simple click). */
+  if (event->type == MOUSEMOVE && gesture) {
+    int start_x = RNA_int_get(op->ptr, "click_x");
+    int start_y = RNA_int_get(op->ptr, "click_y");
+    if (abs(event->xy[0] - start_x) > 3 || abs(event->xy[1] - start_y) > 3) {
+      RNA_boolean_set(op->ptr, "is_simple_click", false);
+    }
+  }
+
+  return WM_gesture_lasso_modal(C, op, event);
+}
+
 static wmOperatorStatus image_select_lasso_exec(bContext *C, wmOperator *op)
 {
   Scene *scene = CTX_data_scene(C);
   ARegion *region = CTX_wm_region(C);
+
+  /* Check if this was a simple click (no drag movement). */
+  bool is_simple_click = RNA_boolean_get(op->ptr, "is_simple_click");
+  if (is_simple_click) {
+    /* Simple click without drag: Reset selection if there is an active selection. */
+    ImagePaintSettings *imapaint = &scene->toolsettings->imapaint;
+    if (imapaint->use_selection_mask) {
+      image_paint_selection_reset(C);
+    }
+    return OPERATOR_FINISHED;
+  }
 
   Array<int2> mcoords = WM_gesture_lasso_path_to_array(C, op);
   if (mcoords.is_empty()) {
@@ -417,8 +478,11 @@ static wmOperatorStatus image_select_lasso_exec(bContext *C, wmOperator *op)
   }
 
   if (mcoords.size() < 3) {
-    /* Click or single point: Deselect all. */
-    image_paint_selection_reset(C);
+    /* Click or single point: Reset selection if there is an active selection. */
+    ImagePaintSettings *imapaint = &scene->toolsettings->imapaint;
+    if (imapaint->use_selection_mask) {
+      image_paint_selection_reset(C);
+    }
     return OPERATOR_FINISHED;
   }
 
@@ -467,8 +531,8 @@ void PAINT_OT_image_select_lasso(wmOperatorType *ot)
   ot->idname = "PAINT_OT_image_select_lasso";
   ot->description = "Select a lasso region of the image";
 
-  ot->invoke = WM_gesture_lasso_invoke;
-  ot->modal = WM_gesture_lasso_modal;
+  ot->invoke = image_select_lasso_invoke;
+  ot->modal = image_select_lasso_modal;
   ot->exec = image_select_lasso_exec;
 
   ot->poll = image_paint_selection_poll;
@@ -476,6 +540,11 @@ void PAINT_OT_image_select_lasso(wmOperatorType *ot)
 
   WM_operator_properties_gesture_lasso(ot);
   WM_operator_properties_select_operation_simple(ot);
+
+  /* Internal properties to track simple clicks. */
+  RNA_def_boolean(ot->srna, "is_simple_click", false, "Simple Click", "Click without drag");
+  RNA_def_int(ot->srna, "click_x", 0, INT_MIN, INT_MAX, "Click X", "", INT_MIN, INT_MAX);
+  RNA_def_int(ot->srna, "click_y", 0, INT_MIN, INT_MAX, "Click Y", "", INT_MIN, INT_MAX);
 }
 
 /**
@@ -505,18 +574,56 @@ static void fill_circle_float(ImBuf *ibuf, int cx, int cy, int radius, float col
   }
 }
 
+/**
+ * Invoke function for circle - stores initial mouse position to detect simple clicks.
+ */
+static wmOperatorStatus image_select_circle_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  RNA_int_set(op->ptr, "click_x", event->xy[0]);
+  RNA_int_set(op->ptr, "click_y", event->xy[1]);
+  /* Assume simple click until mouse moves beyond threshold. */
+  RNA_boolean_set(op->ptr, "is_simple_click", true);
+  return WM_gesture_circle_invoke(C, op, event);
+}
+
+/**
+ * Modal function for circle - detects simple click and resets selection.
+ */
+static wmOperatorStatus image_select_circle_modal(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  wmGesture *gesture = static_cast<wmGesture *>(op->customdata);
+
+  /* Track if mouse has moved during the gesture. */
+  if (event->type == MOUSEMOVE && gesture) {
+    int start_x = RNA_int_get(op->ptr, "click_x");
+    int start_y = RNA_int_get(op->ptr, "click_y");
+    /* Allow a small threshold of 3 pixels to account for accidental micro-movement. */
+    if (abs(event->xy[0] - start_x) > 3 || abs(event->xy[1] - start_y) > 3) {
+      RNA_boolean_set(op->ptr, "is_simple_click", false);
+    }
+  }
+
+  return WM_gesture_circle_modal(C, op, event);
+}
+
 static wmOperatorStatus image_select_circle_exec(bContext *C, wmOperator *op)
 {
   Scene *scene = CTX_data_scene(C);
   ARegion *region = CTX_wm_region(C);
 
+  /* Check if this was a simple click (no drag movement). */
+  bool is_simple_click = RNA_boolean_get(op->ptr, "is_simple_click");
+  
   int mx = RNA_int_get(op->ptr, "x");
   int my = RNA_int_get(op->ptr, "y");
   int mradius = RNA_int_get(op->ptr, "radius");
 
-  if (mradius <= 0) {
-    /* Click without drag: Deselect all. */
-    image_paint_selection_reset(C);
+  if (is_simple_click || mradius <= 0) {
+    /* Simple click without drag: Reset selection if there is an active selection. */
+    ImagePaintSettings *imapaint = &scene->toolsettings->imapaint;
+    if (imapaint->use_selection_mask) {
+      image_paint_selection_reset(C);
+    }
     return OPERATOR_FINISHED;
   }
 
@@ -560,35 +667,7 @@ static wmOperatorStatus image_select_circle_exec(bContext *C, wmOperator *op)
   return OPERATOR_FINISHED;
 }
 
-static wmOperatorStatus image_select_circle_modal(bContext *C, wmOperator *op, const wmEvent *event)
-{
-  wmGesture *gesture = static_cast<wmGesture *>(op->customdata);
-  if (gesture) {
-    bool is_confirm = false;
-    if (event->type == EVT_MODAL_MAP) {
-      if (ELEM(event->val, GESTURE_MODAL_SELECT, GESTURE_MODAL_DESELECT, GESTURE_MODAL_NOP)) {
-        is_confirm = true;
-      }
-    }
-    else if (event->type == LEFTMOUSE && event->val == KM_RELEASE) {
-      is_confirm = true;
-    }
 
-    if (is_confirm) {
-      rcti *rect = static_cast<rcti *>(gesture->customdata);
-      /* Check if mouse moved from the start of the gesture. */
-      if (abs(event->xy[0] - gesture->winrct.xmin - rect->xmin) < 2 &&
-          abs(event->xy[1] - gesture->winrct.ymin - rect->ymin) < 2)
-      {
-        image_paint_selection_reset(C);
-        WM_gesture_end(CTX_wm_window(C), gesture);
-        op->customdata = nullptr;
-        return OPERATOR_FINISHED;
-      }
-    }
-  }
-  return WM_gesture_circle_modal(C, op, event);
-}
 
 void PAINT_OT_image_select_circle(wmOperatorType *ot)
 {
@@ -596,7 +675,7 @@ void PAINT_OT_image_select_circle(wmOperatorType *ot)
   ot->idname = "PAINT_OT_image_select_circle";
   ot->description = "Select a circular region of the image";
 
-  ot->invoke = WM_gesture_circle_invoke;
+  ot->invoke = image_select_circle_invoke;
   ot->modal = image_select_circle_modal;
   ot->exec = image_select_circle_exec;
   ot->cancel = WM_gesture_circle_cancel;
@@ -606,6 +685,11 @@ void PAINT_OT_image_select_circle(wmOperatorType *ot)
 
   WM_operator_properties_gesture_circle(ot);
   WM_operator_properties_select_operation_simple(ot);
+
+  /* Internal properties to track simple clicks. */
+  RNA_def_boolean(ot->srna, "is_simple_click", false, "Simple Click", "Click without drag");
+  RNA_def_int(ot->srna, "click_x", 0, INT_MIN, INT_MAX, "Click X", "", INT_MIN, INT_MAX);
+  RNA_def_int(ot->srna, "click_y", 0, INT_MIN, INT_MAX, "Click Y", "", INT_MIN, INT_MAX);
 }
 
 } // namespace blender

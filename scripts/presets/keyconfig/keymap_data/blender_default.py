@@ -7329,6 +7329,11 @@ def km_image_editor_tool_paint_select_box(params, *, fallback):
                 "paint.image_select_box",
                 **(params.select_tweak_event if (fallback and params.use_fallback_tool_select_mouse) else
                    params.tool_tweak_event))),
+            # Simple click (no drag): reset selection.
+            *([] if (fallback and not params.use_fallback_tool) else [
+                ("paint.image_select_none",
+                 {"type": params.tool_mouse, "value": 'CLICK'}, None),
+            ]),
         ]},
     )
 
@@ -7342,6 +7347,11 @@ def km_image_editor_tool_paint_select_circle(params, *, fallback):
                 "paint.image_select_circle",
                 **(params.select_tweak_event if (fallback and params.use_fallback_tool_select_mouse) else
                    params.tool_tweak_event))),
+            # Simple click (no drag): reset selection.
+            *([] if (fallback and not params.use_fallback_tool) else [
+                ("paint.image_select_none",
+                 {"type": params.tool_mouse, "value": 'CLICK'}, None),
+            ]),
         ]},
     )
 
@@ -7355,6 +7365,11 @@ def km_image_editor_tool_paint_select_lasso(params, *, fallback):
                 "paint.image_select_lasso",
                 **(params.select_tweak_event if (fallback and params.use_fallback_tool_select_mouse) else
                    params.tool_tweak_event))),
+            # Simple click (no drag): reset selection.
+            *([] if (fallback and not params.use_fallback_tool) else [
+                ("paint.image_select_none",
+                 {"type": params.tool_mouse, "value": 'CLICK'}, None),
+            ]),
         ]},
     )
 
